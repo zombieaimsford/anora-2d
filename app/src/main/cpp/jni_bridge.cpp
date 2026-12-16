@@ -4,6 +4,7 @@
 #include <string>
 #include "vision.h"
 #include "exr_io.h"
+#include "lut.h"
 
 using namespace an;
 #define FN(ret, name) extern "C" JNIEXPORT ret JNICALL Java_app_anora2d_Native_##name
@@ -209,6 +210,47 @@ FN(jfloat, nBench)(JNIEnv*, jclass) {  // ms for a representative 640x360 worklo
   Buf b(640, 360, 4); for (size_t i = 0; i < b.d.size(); i++) b.d[i] = (float)((i * 2654435761u) % 1000) / 1000.f;
   auto t0 = clk::now(); gaussian(b.d.data(), b.w, b.h, 4, 12.f);
   float P[10] = {0, 0, 0, 0, 0, 0.5f, 0.5f, 1, 0, 0}; Buf o = lensDistort(b, P);
-  float key[10] = {1, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 0, 0}; keyer(o, nullptr, key);
+  float key[14] = {1, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 0, 0, 0, 0, 0, 0}; keyer(o, nullptr, key);
   return std::chrono::duration<float, std::milli>(clk::now() - t0).count();
 }
+
+// ---- keyer with temporal context, eyedropper sample, object select, LUTs, ML helpers
+FN(void, nKeyTemporal)(JNIEnv* e, jclass, jlong h, jlong hint, jfloatArray params, jlong prev, jlong prevHint, jfloat strength) {
+  FA p(e, params); Buf* b = B(h); Buf* pv = B(prev);
+  std::vector<float> prior;
+  if (pv->w == b->w && pv->h == b->h) {
+    Buf pc = *pv; float p2[14]; std::memcpy(p2, p.p, sizeof(p2)); p2[9] = 1;   // matte view of the previous frame
+    keyer(pc, prevHint ? B(prevHint) : nullptr, p2);
+    Buf flow = blockFlow(*b, *pv);                                           // where each current pixel was in the previous frame
+    prior.resize(b->n());
+    for (int y = 0; y < b->h; y++) for (int x = 0; x < b->w; x++) {
+      const float* f = flow.px(x, y);
+      int sx = std::min(std::max((int)std::lround(x + f[0]), 0), b->w - 1), sy = std::min(std::max((int)std::lround(y + f[1]), 0), b->h - 1);
+      prior[(size_t)y * b->w + x] = pc.px(sx, sy)[0];
+    }
+  }
+  keyer(*b, hint ? B(hint) : nullptr, p.p, prior.empty() ? nullptr : &prior, prior.empty() ? 0.f : strength);
+}
+FN(jfloatArray, nSample)(JNIEnv* e, jclass, jlong h, jfloat x, jfloat y, jint rad) {   // average un-premultiplied linear RGB around (x,y)
+  Buf* b = B(h); double s[3] = {0, 0, 0}; int cnt = 0;
+  for (int j = -rad; j <= rad; j++) for (int i = -rad; i <= rad; i++) {
+    int xx = (int)x + i, yy = (int)y + j; if (xx < 0 || yy < 0 || xx >= b->w || yy >= b->h) continue;
+    const float* p = b->px(xx, yy); if (p[3] < 1e-4f) continue; for (int k = 0; k < 3; k++) s[k] += p[k] / p[3]; cnt++;
+  }
+  std::vector<float> o = {cnt ? (float)(s[0] / cnt) : 0.f, cnt ? (float)(s[1] / cnt) : 0.f, cnt ? (float)(s[2] / cnt) : 0.f};
+  return mkArr(e, o);
+}
+FN(jlong, nObjectSelect)(JNIEnv*, jclass, jlong h, jfloat x, jfloat y, jfloat r, jlong keep) { return H(new Buf(objectSelect(*B(h), x, y, r, keep ? B(keep) : nullptr))); }
+FN(void, nUnion)(JNIEnv*, jclass, jlong a, jlong b) { Buf* x = B(a); Buf* y = B(b); if (x->d.size() == y->d.size()) for (size_t i = 0; i < x->d.size(); i++) x->d[i] = std::max(x->d[i], y->d[i]); }
+FN(jboolean, nApplyLut)(JNIEnv* e, jclass, jlong h, jstring path, jfloat amount) { auto L = getLut(str(e, path)); if (!L) return JNI_FALSE; applyLut(*B(h), *L, amount); return JNI_TRUE; }
+FN(jboolean, nExportCube)(JNIEnv* e, jclass, jfloatArray params, jint n, jstring path) { FA p(e, params); return exportCube(p.p, n, str(e, path).c_str()); }
+// Buffer -> planar CHW float RGB (display-encoded 0..1) at the requested size, for neural networks.
+FN(jfloatArray, nToPlanar)(JNIEnv* e, jclass, jlong h, jint W, jint H2) {
+  Buf* b = B(h); std::vector<float> o((size_t)3 * W * H2);
+  parallel_for(H2, [&](int y0, int y1) { for (int y = y0; y < y1; y++) for (int x = 0; x < W; x++) {
+    float s[4]; sampleClamp(*b, (x + 0.5f) * b->w / W - 0.5f, (y + 0.5f) * b->h / H2 - 0.5f, s);
+    float ia = s[3] > 1e-5f ? 1.f / s[3] : 0.f;
+    for (int k = 0; k < 3; k++) o[(size_t)k * W * H2 + (size_t)y * W + x] = clamp01(enc(s[k] * ia)); } });
+  return mkArr(e, o);
+}
+FN(jlong, nMatteFromFloats)(JNIEnv* e, jclass, jfloatArray data, jint W, jint H2) { FA d(e, data); Buf* b = new Buf(W, H2, 1); std::memcpy(b->d.data(), d.p, std::min((size_t)d.n, b->d.size()) * 4); return H(b); }

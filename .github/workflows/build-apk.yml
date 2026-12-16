@@ -35,6 +35,12 @@ jobs:
           g++ -O2 -std=c++17 -I vendor -I . tests/host_test.cpp exr_impl.cpp -x c vendor/miniz.c -x none -o /tmp/an_test -lpthread
           /tmp/an_test
 
+      - name: Download AI matting model (optional, bundled offline into the APK)
+        run: |
+          mkdir -p app/src/main/assets/models
+          curl -fL --retry 3 -o app/src/main/assets/models/rvm_mobilenetv3_fp32.onnx https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx || { echo "Model download failed - the app will let you import a model manually"; rm -f app/src/main/assets/models/rvm_mobilenetv3_fp32.onnx; }
+          ls -la app/src/main/assets/models || true
+
       - name: Build release APK
         run: gradle :app:assembleRelease --no-daemon --stacktrace
 

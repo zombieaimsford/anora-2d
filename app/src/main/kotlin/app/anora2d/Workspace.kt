@@ -295,8 +295,8 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
             } finally { busy = null }
         }
     }
-    fun rotoPropagate(forward: Boolean, frames: Int) {
-        val l = layer ?: return; if (!comp.hasRoto(l, frame)) { toast("Create a matte on this frame first"); return }
+    fun rotoPropagate(forward: Boolean, frames: Int, excl: Boolean = false) {
+        val l = layer ?: return; if (!comp.hasRoto(l, frame, excl)) { toast(if (excl) "Click an object to remove on this frame first" else "Create a matte on this frame first"); return }
         busy = "Propagating matte…"; progress = 0f; val startF = frame
         scope.launch(Dispatchers.Default) {
             try {
@@ -307,8 +307,8 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
                     synchronized(lock) {
                         val a = comp.source(l, f, previewScale()); val b = comp.source(l, nf, previewScale())
                         if (a != null && b != null && a.w == b.w) {
-                            val prevM = comp.rotoMatte(l, f, a.w, a.hh)
-                            if (prevM != 0L) { val m = Native.nRotoProp(a.h, b.h, prevM, max(3f, a.w / 60f), 3f); comp.saveRoto(l, nf, m); Native.nFree(m); Native.nFree(prevM) }
+                            val prevM = comp.rotoMatte(l, f, a.w, a.hh, excl)
+                            if (prevM != 0L) { val m = Native.nRotoProp(a.h, b.h, prevM, max(3f, a.w / 60f), 3f); comp.saveRoto(l, nf, m, excl); Native.nFree(m); Native.nFree(prevM) }
                         }
                     }
                     f = nf; progress = (k + 1f) / frames
@@ -345,7 +345,84 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
             } finally { busy = null }
         }
     }
-    fun rotoClear() { val l = layer ?: return; l.roto = false; Repo.roto(ctx, project.id).listFiles()?.filter { it.name.startsWith(l.id + "_") }?.forEach { it.delete() }; touch(); commit() }
+    fun rotoClear() { val l = layer ?: return; l.roto = false; Repo.roto(ctx, project.id).listFiles()?.filter { it.name.matches(Regex(Regex.escape(l.id) + "_\\d+\\.png")) }?.forEach { it.delete() }; touch(); commit() }
+    fun excludeClear() { val l = layer ?: return; Repo.roto(ctx, project.id).listFiles()?.filter { it.name.startsWith(l.id + "_x") }?.forEach { it.delete() }; touch(); commit() }
+
+    /** Eyedropper: sample the screen colour from the layer's source at the tapped point. */
+    fun pickScreen(vx: Float, vy: Float, viewW: Float, viewH: Float) {
+        val l = layer ?: return
+        val pp = viewToProject(vx, vy, viewW, viewH)
+        var rgb: FloatArray? = null
+        synchronized(lock) { val s = comp.source(l, frame, previewScale()); if (s != null) { val q = projToBuf(l, frame, s, pp[0], pp[1]); if (q != null) rgb = Native.nSample(s.h, q[0], q[1], 4) } }
+        val c = rgb ?: return
+        var e = l.effects.lastOrNull { it.type == "key" }; if (e == null) { e = Effect("key"); l.effects.add(e) }
+        e.params["custom"]!!.base = 1f; e.params["sr"]!!.base = c[0]; e.params["sg"]!!.base = c[1]; e.params["sb"]!!.base = c[2]
+        tool = 0; touch(); commit(); toast("Screen colour picked")
+    }
+    /** Click an unwanted object (tripod, light, rig…) to key it out; its matte can be propagated over frames. */
+    fun removeObjectAt(vx: Float, vy: Float, viewW: Float, viewH: Float) {
+        val l = layer ?: return; busy = "Selecting object…"
+        val pp = viewToProject(vx, vy, viewW, viewH)
+        scope.launch(Dispatchers.Default) {
+            try {
+                synchronized(lock) {
+                    val s = comp.source(l, frame, previewScale())
+                    if (s != null) {
+                        val q = projToBuf(l, frame, s, pp[0], pp[1])
+                        if (q != null) {
+                            val keep = if (l.roto) comp.rotoMatte(l, frame, s.w, s.hh) else 0L
+                            val m = Native.nObjectSelect(s.h, q[0], q[1], max(6f, s.w / 90f), keep)
+                            val old = comp.rotoMatte(l, frame, s.w, s.hh, true)
+                            if (old != 0L) { Native.nUnion(m, old); Native.nFree(old) }
+                            comp.saveRoto(l, frame, m, true); Native.nFree(m); if (keep != 0L) Native.nFree(keep)
+                        }
+                    }
+                }
+                withContext(Dispatchers.Main) { touch(); commit() }
+            } finally { busy = null }
+        }
+    }
+
+    // ---------------------------------------------------------------- AI matte (neural, recurrent: remembers earlier frames)
+    fun aiMatte(forward: Boolean, frames: Int) {
+        val l = layer ?: return
+        if (!Ai.available(ctx)) { toast("No AI model installed. Import an RVM .onnx in Roto → AI matte."); return }
+        busy = "AI matting…"; progress = 0f; cancelFlag = false; val startF = frame
+        scope.launch(Dispatchers.Default) {
+            var matter: Ai.Matter? = null
+            try {
+                matter = Ai.Matter(ctx)
+                var f = startF; val step = if (forward) 1 else -1
+                for (k in 0 until frames) {
+                    if (cancelFlag || f < l.inF || f >= l.outF) break
+                    synchronized(lock) {
+                        val s = comp.source(l, f, previewScale())
+                        if (s != null) {
+                            val longSide = if (Prefs.tier >= 2) 512 else 384
+                            val sc = min(1f, longSide.toFloat() / max(s.w, s.hh))
+                            val mw = max(16, ((s.w * sc) / 16f).roundToInt() * 16); val mh = max(16, ((s.hh * sc) / 16f).roundToInt() * 16)
+                            val pha = matter.run(Native.nToPlanar(s.h, mw, mh), mw, mh)
+                            val m = Native.nMatteFromFloats(pha, mw, mh); val full = Native.nResizeMatte(m, s.w, s.hh)
+                            comp.saveRoto(l, f, full); Native.nFree(m); Native.nFree(full)
+                        }
+                    }
+                    f += step; progress = (k + 1f) / frames
+                }
+                withContext(Dispatchers.Main) { l.roto = true; touch(); commit() }
+            } catch (e: Throwable) { withContext(Dispatchers.Main) { toast("AI matting failed: ${e.message}") } }
+            finally { matter?.close(); busy = null }
+        }
+    }
+    fun importModel(uri: Uri) {
+        scope.launch(Dispatchers.IO) {
+            try { ctx.contentResolver.openInputStream(uri)?.use { i -> Ai.modelFile(ctx).outputStream().use { i.copyTo(it) } }; withContext(Dispatchers.Main) { toast("AI model installed") } }
+            catch (e: Exception) { withContext(Dispatchers.Main) { toast("Could not import model: ${e.message}") } }
+        }
+    }
+    fun exportCube(e: Effect) {
+        val f = File(Repo.exports(ctx), "${project.name.replace(Regex("[^A-Za-z0-9 _-]"), "_")}_grade_${System.currentTimeMillis() / 1000}.cube")
+        scope.launch(Dispatchers.Default) { val ok = Native.nExportCube(comp.gradeParams(e, frame.toFloat()), 33, f.path); withContext(Dispatchers.Main) { toast(if (ok) "LUT saved: ${f.name} (Files → exports)" else "LUT export failed") } }
+    }
 
     // ---------------------------------------------------------------- export
     fun exportVideo() {

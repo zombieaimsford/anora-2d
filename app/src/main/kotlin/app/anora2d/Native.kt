@@ -38,5 +38,13 @@ object Native {
     @JvmStatic external fun nRotoSeg(h: Long, fg: FloatArray, bg: FloatArray, edge: Float, refine: Float): Long
     @JvmStatic external fun nRotoProp(prev: Long, next: Long, alpha: Long, band: Float, refine: Float): Long
     @JvmStatic external fun nScope(h: Long, kind: Int, out: IntArray, w: Int, hh: Int)
+    @JvmStatic external fun nKeyTemporal(h: Long, hint: Long, params: FloatArray, prev: Long, prevHint: Long, strength: Float)
+    @JvmStatic external fun nSample(h: Long, x: Float, y: Float, rad: Int): FloatArray
+    @JvmStatic external fun nObjectSelect(h: Long, x: Float, y: Float, r: Float, keep: Long): Long
+    @JvmStatic external fun nUnion(a: Long, b: Long)
+    @JvmStatic external fun nApplyLut(h: Long, path: String, amount: Float): Boolean
+    @JvmStatic external fun nExportCube(params: FloatArray, n: Int, path: String): Boolean
+    @JvmStatic external fun nToPlanar(h: Long, w: Int, hh: Int): FloatArray
+    @JvmStatic external fun nMatteFromFloats(data: FloatArray, w: Int, hh: Int): Long
     @JvmStatic external fun nBench(): Float
 }

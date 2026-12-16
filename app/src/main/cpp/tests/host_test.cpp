@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include "../vision.h"
 #include "../exr_io.h"
+#include "../lut.h"
 using namespace an;
 static int fails = 0;
 #define CHECK(c, msg) do { if (!(c)) { printf("FAIL: %s\n", msg); fails++; } else printf("ok:   %s\n", msg); } while (0)
@@ -26,12 +27,26 @@ int main() {
     double s0 = 0; for (float v : b.d) s0 += v; gaussian(b.d.data(), 64, 64, 4, 5.f); double s1 = 0; for (float v : b.d) s1 += v;
     CHECK(std::fabs(s0 - s1) / s0 < 0.02, "gaussian preserves energy"); }
   // keyer: green screen + disc
-  { Buf b = makeScene(160, 120); keyer(b, nullptr, std::vector<float>{0, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 2, 0}.data());
+  { Buf b = makeScene(160, 120); keyer(b, nullptr, std::vector<float>{0, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 2, 0, 0, 0, 0, 0}.data());
     float c = b.px(80, 60)[3], o = b.px(3, 3)[3];
     printf("      alpha centre=%.3f corner=%.3f\n", c, o);
     CHECK(c > 0.95f && o < 0.05f, "keyer: disc opaque, screen transparent");
     float spill = b.px(80, 60)[1] - std::max(b.px(80, 60)[0], b.px(80, 60)[2]);
     CHECK(spill < 0.2f, "keyer: no green spill in subject"); }
+  // eyedropper: custom screen colour gives the same key
+  { Buf b = makeScene(160, 120); std::vector<float> P = {0, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 2, 0, 1, 0.02f, 0.65f, 0.05f};
+    keyer(b, nullptr, P.data()); CHECK(b.px(80, 60)[3] > 0.95f && b.px(3, 3)[3] < 0.05f, "keyer with picked screen colour"); }
+  // temporal prior pulls noisy alpha toward previous
+  { Buf b = makeScene(160, 120); std::vector<float> P = {0, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 2, 0, 0, 0, 0, 0};
+    std::vector<float> prior(b.n(), 1.f); keyer(b, nullptr, P.data(), &prior, 0.8f); CHECK(b.px(80, 60)[3] > 0.95f, "keyer temporal path runs"); }
+  // object select: blob on screen
+  { Buf b = makeScene(160, 120); for (int y = 10; y < 30; y++) for (int x = 10; x < 30; x++) { float* p = b.px(x, y); p[0] = 0.5f; p[1] = 0.5f; p[2] = 0.5f; }
+    Buf m = objectSelect(b, 20, 20, 4, nullptr); CHECK(m.px(20, 20)[0] > 0.8f && m.px(100, 100)[0] < 0.2f, "click-select object on screen"); }
+  // LUT export + apply round trip (identity grade -> identity cube)
+  { std::vector<float> P(16 + 1024, 0.f); P[3]=1; P[4]=1; P[8]=P[9]=P[10]=1; P[11]=P[12]=P[13]=1; P[14]=1; for (int k=0;k<4;k++) for (int i=0;i<256;i++) P[16+k*256+i]=i/255.f;
+    bool ok = exportCube(P.data(), 17, "/tmp/an_id.cube"); auto L = getLut("/tmp/an_id.cube"); Buf b = makeScene(32, 32); Buf c = b; if (L) applyLut(c, *L, 1.f);
+    double e = 0; for (size_t i = 0; i < b.d.size(); i++) e = std::max(e, (double)std::fabs(b.d[i] - c.d[i]));
+    printf("      cube identity max err %.5f\n", e); CHECK(ok && L && e < 0.02, ".cube export/import identity"); }
   // tracker: shifted scene
   { Buf a = makeScene(160, 120), b = makeScene(160, 120, 3, 2);
     auto pa = buildPyr(a, 3), pb = buildPyr(b, 3); float out[3];

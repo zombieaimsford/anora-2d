@@ -171,22 +171,23 @@ class Compositor(val ctx: Context, val p: Project) {
         return null
     }
 
-    private fun rotoFile(l: Layer, sf: Int) = File(Repo.roto(ctx, p.id), "${l.id}_$sf.png")
-    fun rotoMatte(l: Layer, frame: Int, w: Int, h: Int): Long {
+    private fun rotoFile(l: Layer, sf: Int, excl: Boolean = false) = File(Repo.roto(ctx, p.id), if (excl) "${l.id}_x$sf.png" else "${l.id}_$sf.png")
+    /** Matte for a frame: the subject matte (roto / AI), or with excl=true the "remove these objects" matte. 0 if none. */
+    fun rotoMatte(l: Layer, frame: Int, w: Int, h: Int, excl: Boolean = false): Long {
         val sf = l.srcStart + ((frame - l.inF) * l.speed).roundToInt()
-        val f = rotoFile(l, sf); if (!f.exists()) return 0L
+        val f = rotoFile(l, sf, excl); if (!f.exists()) return 0L
         val bmp = BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }) ?: return 0L
         val m = Native.nMatteFromBitmap(bmp); bmp.recycle()
         if (m != 0L && (Native.nWidth(m) != w || Native.nHeight(m) != h)) { val r = Native.nResizeMatte(m, w, h); Native.nFree(m); return r }
         return m
     }
-    fun saveRoto(l: Layer, frame: Int, matte: Long) {
+    fun saveRoto(l: Layer, frame: Int, matte: Long, excl: Boolean = false) {
         val sf = l.srcStart + ((frame - l.inF) * l.speed).roundToInt()
         val bmp = Bitmap.createBitmap(Native.nWidth(matte), Native.nHeight(matte), Bitmap.Config.ARGB_8888)
         Native.nMatteToBitmap(matte, bmp)
-        rotoFile(l, sf).outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }; bmp.recycle()
+        rotoFile(l, sf, excl).outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }; bmp.recycle()
     }
-    fun hasRoto(l: Layer, frame: Int) = rotoFile(l, l.srcStart + ((frame - l.inF) * l.speed).roundToInt()).exists()
+    fun hasRoto(l: Layer, frame: Int, excl: Boolean = false) = rotoFile(l, l.srcStart + ((frame - l.inF) * l.speed).roundToInt(), excl).exists()
 
     // ------------------------------------------------------------------ geometry
     private fun trackSim(l: Layer, frame: Int): FloatArray? {
@@ -249,7 +250,7 @@ class Compositor(val ctx: Context, val p: Project) {
         }
         return Native.nDepthGen(work, floatArrayOf(1f, 0.6f, 0.3f, 0f, max(4f, bw / 120f)))
     }
-    private fun gradeParams(e: Effect, t: Float): FloatArray {
+    fun gradeParams(e: Effect, t: Float): FloatArray {
         val a = FloatArray(16 + 1024)
         a[0] = e.p("ev", t); a[1] = e.p("temp", t); a[2] = e.p("tint", t); a[3] = e.p("con", t); a[4] = e.p("sat", t)
         a[5] = e.p("liftr", t); a[6] = e.p("liftg", t); a[7] = e.p("liftb", t)
@@ -267,8 +268,15 @@ class Compositor(val ctx: Context, val p: Project) {
             when (e.type) {
                 "key" -> {
                     val f = floatArrayOf(e.p("screen", t).roundToInt().toFloat(), e.p("tol", t), e.p("cb", t), e.p("cw", t), e.p("despill", t),
-                        max(1f, e.p("band", t) * bs), (e.p("refine", t) * bs).roundToInt().toFloat(), e.p("eps", t), (e.p("despeckle", t) * bs).roundToInt().toFloat(), e.p("view", t).roundToInt().toFloat())
-                    Native.nEffect(work, 1, f, if (l.roto) matte else 0L)
+                        max(1f, e.p("band", t) * bs), (e.p("refine", t) * bs).roundToInt().toFloat(), e.p("eps", t), (e.p("despeckle", t) * bs).roundToInt().toFloat(), e.p("view", t).roundToInt().toFloat(),
+                        if (e.p("custom", t) > 0.5f) 1f else 0f, e.p("sr", t), e.p("sg", t), e.p("sb", t))
+                    val tmp = e.p("temporal", t)
+                    val prev = if (tmp > 0.01f && frame - 1 >= l.inF) source(l, frame - 1, scale) else null
+                    if (prev != null && prev.w == bw && prev.hh == bh) {
+                        val ph = if (l.roto) rotoMatte(l, frame - 1, bw, bh) else 0L
+                        Native.nKeyTemporal(work, if (l.roto) matte else 0L, f, prev.h, ph, tmp)
+                        if (ph != 0L) Native.nFree(ph)
+                    } else Native.nEffect(work, 1, f, if (l.roto) matte else 0L)
                 }
                 "gauss" -> Native.nEffect(work, 2, floatArrayOf(e.p("sigma", t) * bs), 0L)
                 "lens" -> {
@@ -281,6 +289,7 @@ class Compositor(val ctx: Context, val p: Project) {
                     Native.nEffect(work, 4, floatArrayOf(e.p("focus", t), e.p("dof", t), e.p("fall", t), e.p("sigma", t) * bs), d); Native.nFree(d)
                 }
                 "grade" -> Native.nEffect(work, 5, gradeParams(e, t), 0L)
+                "lut" -> if (e.ref.isNotEmpty()) Native.nApplyLut(work, e.ref, e.p("amount", t))
                 "distort" -> Native.nEffect(work, 6, floatArrayOf(e.p("k1", t), e.p("k2", t), e.p("k3", t), e.p("p1", t), e.p("p2", t), e.p("cx", t), e.p("cy", t), e.p("zoom", t), e.p("ca", t), e.p("mode", t)), 0L)
                 "dirblur" -> Native.nEffect(work, 7, floatArrayOf(e.p("angle", t), e.p("len", t) * bs), 0L)
                 "vecblur" -> {
@@ -311,6 +320,8 @@ class Compositor(val ctx: Context, val p: Project) {
             applyEffects(l, work, frame, scale, matte)
             if (l.roto && matte != 0L && l.effects.none { it.type == "key" && it.enabled }) Native.nMultiplyAlpha(work, matte, false)
             if (matte != 0L) Native.nFree(matte)
+            val ex = rotoMatte(l, frame, s.w, s.hh, true)
+            if (ex != 0L) { Native.nMultiplyAlpha(work, ex, true); Native.nFree(ex) }   // objects the user clicked to remove
             applyMasks(l, work, s.w, s.hh, t)
             val opacity = l.op.at(t).coerceIn(0f, 1f)
             fun inv(f: Float): FloatArray? = M3.inv(M3.mul(M3.sc(sx, sy), bufToProject(l, f.roundToInt(), s.w, s.hh)).let { it })

@@ -11,5 +11,9 @@ The engine is C++ (`app/src/main/cpp`): linear-light float RGBA, O(1) box/guided
 GitHub Actions builds a release APK on every push (see `.github/workflows/build-apk.yml`): the APK is attached to the run and to a GitHub Release.
 Locally: `gradle :app:assembleRelease` (needs Android SDK, NDK 27, CMake 3.22).
 
+## AI matting model
+The build downloads Robust Video Matting (`rvm_mobilenetv3_fp32.onnx`, ONNX, runs offline via ONNX Runtime) into the APK. It is a recurrent network (temporal memory), trained on people.
+**Licence note:** RVM is GPL-3.0. Check that against how you intend to distribute the APK. You can also import any RVM-compatible `.onnx` inside the app (Roto -> AI matte).
+
 ## Honest limits
-No neural networks are bundled: roto and depth are classical algorithms. Audio is not yet mixed into rendered exports (lossless cuts keep it). Tiled / multipart EXR are not supported.
+Roto strokes and depth generation are classical algorithms; the AI matte (people only) needs the model above. Audio is not yet mixed into rendered exports (lossless cuts keep it). Tiled / multipart EXR are not supported.

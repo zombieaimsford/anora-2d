@@ -1,6 +1,11 @@
 package app.anora2d
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
@@ -151,7 +156,12 @@ fun TransformTab(ws: Workspace) = NeedLayer(ws) { l ->
 
 @Composable
 fun EffectsTab(ws: Workspace) = NeedLayer(ws) { l ->
-    val r = ws.rev; val pal = LocalPal.current
+    val r = ws.rev; val pal = LocalPal.current; val ctx = LocalContext.current
+    var lutTarget by remember { mutableStateOf<Effect?>(null) }
+    val lutPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val e = lutTarget
+        if (uri != null && e != null) { try { val f = Media.copyIn(ctx, uri, Repo.media(ctx, ws.project.id), Media.displayName(ctx, uri)); e.ref = f.path; ws.touch(); ws.commit() } catch (x: Exception) { ws.toast("Could not read the LUT file") } }
+    }
     Dim("Add effect"); FlowRow2 { Fx.list.forEach { d -> Chip(d.title, false) { ws.addEffect(d.type) } } }
     l.effects.toList().forEachIndexed { idx, e ->
         val d = Fx.def(e.type)
@@ -167,8 +177,14 @@ fun EffectsTab(ws: Workspace) = NeedLayer(ws) { l ->
                     Chip("Auto (generated)", l.depthRef.isEmpty()) { l.depthRef = ""; ws.touch(); ws.commit() }
                     ws.project.layers.filter { it.id != l.id && (it.type == LT.IMAGE || it.type == LT.SEQ) }.forEach { o -> Chip(o.name, l.depthRef == o.id) { l.depthRef = o.id; ws.touch(); ws.commit() } } }
             }
+            if (e.type == "key") FlowRow2 {
+                Btn("◎ Pick screen colour", { ws.tool = 5 }, primary = ws.tool == 5)
+                Btn("Auto colour", { e.params["custom"]!!.base = 0f; ws.touch(); ws.commit() }, enabled = e.p("custom", 0f) > 0.5f)
+                Btn("Click object to remove…", { ws.tool = 6 })
+            }
+            if (e.type == "lut") { Btn("Choose .cube file…", { lutTarget = e; lutPicker.launch(arrayOf("*/*")) }); Dim(if (e.ref.isEmpty()) "No LUT chosen" else java.io.File(e.ref).name) }
             if (e.type == "pin") { Dim("Track set (needs 4 tracked points)"); FlowRow2 { ws.project.tracks.forEach { tr -> Chip(tr.name, e.ref == tr.id) { e.ref = tr.id; ws.touch(); ws.commit() } } } }
-            d.params.filter { it.key != "dummy" }.forEach { pd -> val a = e.params[pd.key]!!; AnimSlider(ws, pd.label, a, pd.min, pd.max, pd.step) }
+            d.params.filter { it.key !in setOf("dummy", "custom", "sr", "sg", "sb") }.forEach { pd -> val a = e.params[pd.key]!!; AnimSlider(ws, pd.label, a, pd.min, pd.max, pd.step) }
         } }
     }
     if (l.effects.isEmpty()) Dim("No effects yet. Try Keyer for green screen, Lens blur for depth of field, Colour grade for looks.")
@@ -238,6 +254,24 @@ fun RotoTab(ws: Workspace) = NeedLayer(ws) { l ->
     Toggle("Use matte on this layer", l.roto) { l.roto = it; ws.touch(); ws.commit() }
     Dim("With a Keyer effect on the layer the matte becomes its hint (best edges on green screen); without one it cuts the layer out directly.")
     Btn("Delete mattes of this layer", { ws.rotoClear() })
+
+    val ctx = LocalContext.current
+    val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) ws.importModel(uri) }
+    Title("AI matte (neural network)")
+    Dim(if (Ai.hasModel(ctx)) "Matting model installed. It is recurrent: it remembers the previous frames, so hair and edges stay stable. Trained on people." else "No model installed. The GitHub build bundles one automatically; or import any Robust Video Matting .onnx below.")
+    Dim("Run it, then add a Keyer to the layer: the AI matte becomes the keyer's hint (AI shape + physical screen unmixing).")
+    FlowRow2 {
+        Btn("AI matte this frame", { ws.aiMatte(true, 1) }, primary = true)
+        Btn("Forward ▶ $n", { ws.aiMatte(true, n) }); Btn("◀ Backward $n", { ws.aiMatte(false, n) })
+        Btn("Import model…", { modelPicker.launch(arrayOf("*/*")) })
+    }
+    Title("Remove unwanted objects")
+    Dim("Tap a tripod, light stand, rig or anything else that is not the subject. It is keyed out; use Propagate to follow it through the shot. If the layer has a subject matte, the subject is protected.")
+    FlowRow2 {
+        Btn(if (ws.tool == 6) "✓ Tap objects…" else "☝ Tap object to remove", { ws.tool = if (ws.tool == 6) 0 else 6 }, primary = ws.tool == 6)
+        Btn("Propagate ▶ $n", { ws.tool = 0; ws.rotoPropagate(true, n, true) }); Btn("◀ Propagate $n", { ws.tool = 0; ws.rotoPropagate(false, n, true) })
+        Btn("Restore all", { ws.excludeClear() })
+    }
 }
 
 @Composable
@@ -250,7 +284,57 @@ fun ColourTab(ws: Workspace) = NeedLayer(ws) { l ->
     Dim("Tap the graph to add a point, drag to move, long-press a point to remove it.")
     Btn("Reset curve", { g.curves[ch] = floatArrayOf(0f, 0f, 1f, 1f); ws.touch(); ws.commit() })
     for (k in listOf("ev", "temp", "tint", "con", "sat", "mix")) { val pd = Fx.def("grade").params.first { it.key == k }; AnimSlider(ws, pd.label, g.params[k]!!, pd.min, pd.max) }
-    Dim("Lift / gamma / gain per channel are under Effects → Colour grade.")
+    Title("Colour wheels")
+    Dim("Drag the dot to push colour into shadows (lift), midtones (gamma) or highlights (gain). Sliders below each wheel change that range's brightness.")
+    val tt = ws.frame.toFloat()
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+        Wheel(ws, "Lift", arrayOf(g.params["liftr"]!!, g.params["liftg"]!!, g.params["liftb"]!!), 0.12f, -0.3f, 0.3f)
+        Wheel(ws, "Gamma", arrayOf(g.params["gamr"]!!, g.params["gamg"]!!, g.params["gamb"]!!), 0.5f, 0.3f, 3f)
+        Wheel(ws, "Gain", arrayOf(g.params["gainr"]!!, g.params["gaing"]!!, g.params["gainb"]!!), 0.5f, 0f, 3f)
+    }
+    FlowRow2 { Btn("Key all wheels", { listOf("liftr", "liftg", "liftb", "gamr", "gamg", "gamb", "gainr", "gaing", "gainb").forEach { k -> val a = g.params[k]!!; if (!a.hasKey(tt)) a.toggleKey(tt) }; ws.touch(); ws.commit() }) }
+    Title("LUTs")
+    val ctx = LocalContext.current
+    var pendingLut by remember { mutableStateOf<Effect?>(null) }
+    val lutPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val e = pendingLut
+        if (uri != null && e != null) { try { val f = Media.copyIn(ctx, uri, Repo.media(ctx, ws.project.id), Media.displayName(ctx, uri)); e.ref = f.path; ws.touch(); ws.commit() } catch (x: Exception) { ws.toast("Could not read the LUT file") } }
+    }
+    FlowRow2 {
+        Btn("Import .cube LUT…", { ws.addEffect("lut"); pendingLut = l.effects.lastOrNull(); lutPicker.launch(arrayOf("*/*")) })
+        Btn("Export this grade as .cube", { ws.exportCube(g) })
+    }
+    Dim("LUTs run in display space (Rec.709 look LUTs). Imported LUTs appear under Effects → LUT with an amount slider.")
+}
+
+/** Colour wheel bound to three channel values (R,G,B).  Position = colour cast, the master slider shifts all three. */
+@Composable
+fun Wheel(ws: Workspace, label: String, a: Array<Anim>, range: Float, lo: Float, hi: Float) {
+    val r = ws.rev; val t = ws.frame.toFloat(); val pal = LocalPal.current
+    val v = FloatArray(3) { a[it].at(t) }; val m = (v[0] + v[1] + v[2]) / 3f
+    val c = FloatArray(3) { v[it] - m }
+    val px = (c[0] - 0.5f * c[1] - 0.5f * c[2]) / range; val py = 0.866f * (c[1] - c[2]) / range
+    val cs = floatArrayOf(1f, -0.5f, -0.5f); val sn = floatArrayOf(0f, 0.866f, -0.866f)
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(108.dp)) {
+        Dim(label)
+        fun setFrom(x: Float, y: Float, size: Float) {
+            var ux = (x - size / 2f) / (size / 2f); var uy = (y - size / 2f) / (size / 2f)
+            val d = hypot(ux, uy); if (d > 1f) { ux /= d; uy /= d }
+            val mm = (a[0].at(t) + a[1].at(t) + a[2].at(t)) / 3f
+            for (k in 0..2) ws.setProp(a[k], (mm + 2f / 3f * range * (ux * cs[k] + uy * sn[k])).coerceIn(lo, hi))
+        }
+        Canvas(Modifier.size(96.dp).pointerInput(Unit) { detectDragGestures(onDragEnd = { ws.commit() }) { ch, _ -> setFrom(ch.position.x, ch.position.y, size.width.toFloat()) } }
+            .pointerInput(Unit) { detectTapGestures(onDoubleTap = { for (k in 0..2) { val base = if (lo < 0f) 0f else 1f; ws.setProp(a[k], base) }; ws.commit() }, onTap = { o -> setFrom(o.x, o.y, size.width.toFloat()); ws.commit() }) }) {
+            val rad = size.minDimension / 2f; val ctr = Offset(size.width / 2f, size.height / 2f)
+            drawCircle(Brush.sweepGradient(listOf(Color.Red, Color.Yellow, Color.Green, Color.Cyan, Color.Blue, Color.Magenta, Color.Red)), rad, ctr)
+            drawCircle(Brush.radialGradient(listOf(Color(0xFF808080), Color(0x00808080)), ctr, rad), rad, ctr)
+            drawCircle(Color.White, rad, ctr, style = Stroke(1.5.dp.toPx()))
+            val pp = Offset(ctr.x + px.coerceIn(-1f, 1f) * rad, ctr.y + py.coerceIn(-1f, 1f) * rad)
+            drawCircle(Color.Black, 8.dp.toPx(), pp); drawCircle(Color.White, 6.dp.toPx(), pp, style = Stroke(2.dp.toPx()))
+        }
+        Slider(m, { nv -> for (k in 0..2) ws.setProp(a[k], (a[k].at(t) + (nv - (a[0].at(t) + a[1].at(t) + a[2].at(t)) / 3f)).coerceIn(lo, hi)) }, onValueChangeFinished = { ws.commit() }, valueRange = lo..hi,
+            colors = SliderDefaults.colors(thumbColor = pal.accent, activeTrackColor = pal.accent, inactiveTrackColor = pal.surfaceHi))
+    }
 }
 
 @Composable

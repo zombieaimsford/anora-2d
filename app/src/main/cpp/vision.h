@@ -60,7 +60,7 @@ inline void normalizePct(std::vector<float>& v, float lo, float hi) {
 // 4. true foreground colour recovered by solving the mixing equation, then despilled.
 // P: [0]screen(0 auto,1 green,2 blue) [1]spillTol [2]clipBlack [3]clipWhite [4]despill [5]bandPx
 //    [6]refineR [7]refineEps [8]despeckle [9]view(0 comp,1 matte,2 fg)
-inline void keyer(Buf& img, const Buf* hint, const float* P) {
+inline void keyer(Buf& img, const Buf* hint, const float* P, const std::vector<float>* prior = nullptr, float tstr = 0.f) {
   int w = img.w, h = img.h;
   size_t n = (size_t)w * h;
   std::vector<float> I(n * 3), L(n), a0(n);
@@ -95,6 +95,12 @@ inline void keyer(Buf& img, const Buf* hint, const float* P) {
   float Sc[3];
   if (sw > 8) for (int k = 0; k < 3; k++) Sc[k] = (float)(S[k] / sw);
   else { Sc[0] = Sc[1] = Sc[2] = 0.1f; Sc[sc] = 0.7f; }
+  if (P[10] > 0.5f) {   // eyedropper: user-picked screen colour (linear RGB in P[11..13])
+    Sc[0] = P[11]; Sc[1] = P[12]; Sc[2] = P[13];
+    int bk = 0; float bd = -1e9f;
+    for (int k = 0; k < 3; k++) { float d0 = dom(Sc, k); if (d0 > bd) { bd = d0; bk = k; } }
+    sc = bk;
+  }
   // local screen estimate (normalised convolution)
   std::vector<float> num(n * 4);
   for (size_t i = 0; i < n; i++) {
@@ -141,6 +147,8 @@ inline void keyer(Buf& img, const Buf* hint, const float* P) {
     al = guided(L, al, w, h, rr, std::max(1e-5f, P[7]));
     for (auto& v : al) v = clamp01(v);
   }
+  if (prior && tstr > 0.f)   // temporal stabilisation: pull toward the motion-compensated previous matte where they agree
+    for (size_t i = 0; i < n; i++) { float d0 = std::fabs(al[i] - (*prior)[i]); float k = tstr * (1.f - smooth(0.12f, 0.45f, d0)); al[i] += ((*prior)[i] - al[i]) * k; }
   int ds = (int)P[8];
   if (ds > 0) {
     std::vector<float> m(n);
@@ -628,6 +636,27 @@ inline Buf rotoPropagate(const Buf& prev, const Buf& next, const Buf& prevAlpha,
   for (size_t i = 0; i < fg.size(); i++) { fg[i] = bl[i] > 0.999f; bg[i] = bl[i] < 0.001f; any |= fg[i]; }
   if (!any) { Buf out(w, h, 1); out.d = warped; return out; }
   return rotoCore(next, fg, bg, o);
+}
+
+
+// Click-to-select an object to remove: seeds = click disk (object) vs screen-coloured pixels and the kept subject (background).
+inline Buf objectSelect(const Buf& img, float cx, float cy, float rad, const Buf* keep) {
+  int w = img.w, h = img.h; size_t n = img.n();
+  std::vector<uint8_t> fg(n, 0), bg(n, 0);
+  paintDisk(fg, w, h, cx, cy, rad);
+  double dg = 0, db = 0;
+  std::vector<float> dgv(n), dbv(n);
+  for (size_t i = 0; i < n; i++) {
+    const float* p = &img.d[i * 4]; float ia = p[3] > 1e-5f ? 1.f / p[3] : 0.f;
+    float r = p[0] * ia, g = p[1] * ia, b = p[2] * ia;
+    dgv[i] = g - std::max(r, b); dbv[i] = b - std::max(r, g);
+    dg += std::max(0.f, dgv[i]); db += std::max(0.f, dbv[i]);
+  }
+  const std::vector<float>& dm = dg >= db ? dgv : dbv;
+  for (size_t i = 0; i < n; i++) if (dm[i] > 0.15f && !fg[i]) bg[i] = 1;
+  if (keep) for (size_t i = 0; i < n; i++) if (keep->d[i] > 0.5f && !fg[i]) bg[i] = 1;
+  RotoOpts o; o.edge = 1.5f; o.refineR = 2.f;
+  return rotoCore(img, fg, bg, o);
 }
 
 }  // namespace an

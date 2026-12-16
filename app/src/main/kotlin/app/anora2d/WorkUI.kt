@@ -130,6 +130,8 @@ fun Viewer(ws: Workspace, modifier: Modifier) {
                         }
                     }
                     2 -> detectTapGestures { o -> ws.pendingPts.add(o.x / size.width * p.w); ws.pendingPts.add(o.y / size.height * p.h) }
+                    5 -> detectTapGestures { o -> ws.pickScreen(o.x, o.y, sw, sh) }
+                    6 -> detectTapGestures { o -> ws.removeObjectAt(o.x, o.y, sw, sh) }
                     else -> detectDragGestures(onDragStart = { o -> ws.addStroke(ws.tool == 3, o.x, o.y, sw, sh, brush) }) { ch, _ -> ws.addStroke(ws.tool == 3, ch.position.x, ch.position.y, sw, sh, brush) }
                 }
             }) {
@@ -165,7 +167,7 @@ fun Viewer(ws: Workspace, modifier: Modifier) {
                     while (k + 1 < pts.size) { drawCircle(Color(0xFFFF9800), 5.dp.toPx(), Offset(pts[k] * sx, pts[k + 1] * sy), style = Stroke(2.dp.toPx())); k += 2 } }
             }
             if (ws.tool != 0) Box(Modifier.align(Alignment.TopCenter).padding(6.dp)) {
-                Glass(corner = 20, glow = true) { Text(when (ws.tool) { 1 -> "Tap to add mask points"; 2 -> "Tap to place track points"; 3 -> "Paint over the subject"; else -> "Paint over the background" },
+                Glass(corner = 20, glow = true) { Text(when (ws.tool) { 1 -> "Tap to add mask points"; 2 -> "Tap to place track points"; 3 -> "Paint over the subject"; 5 -> "Tap the green / blue screen to sample its colour"; 6 -> "Tap an object to key it out"; else -> "Paint over the background" },
                     color = pal.text, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) }
             }
         }

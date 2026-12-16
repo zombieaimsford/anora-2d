@@ -63,8 +63,10 @@ object Fx {
             ParamDef("tol", "Spill tolerance", 0f, 0.5f, 0.05f), ParamDef("cb", "Clip black", 0f, 1f, 0.05f), ParamDef("cw", "Clip white", 0f, 1f, 0.95f),
             ParamDef("despill", "Despill", 0f, 1f, 0.8f), ParamDef("band", "Edge band (px)", 1f, 60f, 12f, 1f),
             ParamDef("refine", "Edge refine radius", 0f, 32f, 4f, 1f), ParamDef("eps", "Refine softness", 0.0001f, 0.05f, 0.001f),
-            ParamDef("despeckle", "Despeckle", 0f, 12f, 2f, 1f), ParamDef("view", "View: 0 result, 1 matte, 2 foreground", 0f, 2f, 0f, 1f)),
-            "Uses the layer's roto matte as a hint when Roto is on."),
+            ParamDef("despeckle", "Despeckle", 0f, 12f, 2f, 1f), ParamDef("view", "View: 0 result, 1 matte, 2 foreground", 0f, 2f, 0f, 1f),
+            ParamDef("temporal", "Temporal stability (uses previous frame)", 0f, 1f, 0.6f),
+            ParamDef("custom", "custom", 0f, 1f, 0f, 1f), ParamDef("sr", "sr", 0f, 1f, 0.02f), ParamDef("sg", "sg", 0f, 1f, 0.65f), ParamDef("sb", "sb", 0f, 1f, 0.05f)),
+            "Uses the layer's roto / AI matte as a hint. Pick the screen colour with the eyedropper for tricky lighting."),
         FxDef("gauss", "Gaussian blur", 2, listOf(ParamDef("sigma", "Radius", 0f, 80f, 8f))),
         FxDef("lens", "Lens blur (depth of field)", 3, listOf(
             ParamDef("focus", "Focus depth", 0f, 1f, 0.3f), ParamDef("dof", "In-focus range", 0f, 0.5f, 0.05f), ParamDef("fall", "Falloff", 0.05f, 1f, 0.4f),
@@ -89,6 +91,7 @@ object Fx {
         FxDef("dirblur", "Directional blur", 7, listOf(ParamDef("angle", "Angle", 0f, 6.28f, 0f), ParamDef("len", "Length (px)", 0f, 120f, 20f))),
         FxDef("vecblur", "Motion blur (footage)", 8, listOf(ParamDef("shutter", "Shutter (0.5 = 180°)", 0f, 1.5f, 0.5f), ParamDef("samples", "Max samples", 2f, 48f, 16f, 1f)),
             "Estimates motion between frames and blurs along it."),
+        FxDef("lut", "LUT (.cube)", 9, listOf(ParamDef("amount", "Amount", 0f, 1f, 1f)), "Pick a .cube file below."),
         FxDef("pin", "Corner pin (from 4 tracks)", 0, listOf(ParamDef("dummy", "Uses tracks T1–T4 of the linked track set", 0f, 1f, 0f))),
     )
     fun def(type: String) = list.first { it.type == type }
