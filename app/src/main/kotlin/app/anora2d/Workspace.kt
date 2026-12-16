@@ -1,0 +1,387 @@
+package app.anora2d
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.compose.runtime.*
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+import kotlin.math.*
+
+/** Everything the editor / compositor screens share: the open project, playhead, selection, render loop and actions. */
+class Workspace(val ctx: Context, val project: Project, private val scope: CoroutineScope) {
+    var rev by mutableIntStateOf(0)
+    var frame by mutableIntStateOf(0)
+    var playing by mutableStateOf(false)
+    var selected by mutableStateOf("")
+    var mode by mutableIntStateOf(project.mode)               // 0 editor, 1 compositing
+    var preview by mutableStateOf<ImageBitmap?>(null)
+    var renderMs by mutableFloatStateOf(0f)
+    var previewW by mutableIntStateOf(0)
+    var previewH by mutableIntStateOf(0)
+    var tool by mutableIntStateOf(0)                           // 0 none, 1 mask points, 2 tracker point, 3 roto FG, 4 roto BG
+    var message by mutableStateOf<String?>(null)
+    var busy by mutableStateOf<String?>(null)
+    var progress by mutableFloatStateOf(0f)
+    var cancelFlag = false
+    val pendingPts = mutableStateListOf<Float>()               // tracker points placed (project px), x,y pairs
+    val fgStrokes = mutableStateListOf<Float>()                // roto strokes, buffer px: x,y,r
+    val bgStrokes = mutableStateListOf<Float>()
+    val strokeDisp = mutableStateListOf<Float>()               // for drawing: x,y (project px), r (project px), isFg
+    var activeMask by mutableIntStateOf(-1)
+    var scopeKind by mutableIntStateOf(1)
+    var scopeBmp by mutableStateOf<ImageBitmap?>(null)
+    var lastExport by mutableStateOf<File?>(null)
+
+    val comp = Compositor(ctx, project)
+    val lock = Any()
+    private val undo = ArrayList<String>(); private var undoIdx = -1
+    private val trigger = Channel<Unit>(Channel.CONFLATED)
+    private val bmps = arrayOfNulls<Bitmap>(2); private var bmpI = 0
+    private var scopeCounter = 0
+
+    init {
+        project.layers.firstOrNull()?.let { selected = it.id }
+        commit()
+        scope.launch(Dispatchers.Default) { for (u in trigger) renderNow() }
+        requestRender()
+    }
+
+    val layer: Layer? get() = project.layer(selected)
+    fun touch() { rev++; requestRender() }
+    fun requestRender() { trigger.trySend(Unit) }
+    fun <T> edit(block: () -> T): T { val r = synchronized(lock) { block() }; touch(); return r }
+    fun toast(s: String) { message = s }
+
+    // ---------------------------------------------------------------- undo / redo / save
+    fun commit() {
+        val s = project.json().toString()
+        if (undoIdx >= 0 && undo[undoIdx] == s) return
+        while (undo.size > undoIdx + 1) undo.removeAt(undo.size - 1)
+        undo.add(s); if (undo.size > 40) undo.removeAt(0); undoIdx = undo.size - 1
+        if (Prefs.autosave) scope.launch(Dispatchers.IO) { try { Repo.save(ctx, project) } catch (e: Exception) {} }
+    }
+    private fun restore(s: String) {
+        synchronized(lock) {
+            val q = Project.load(JSONObject(s))
+            project.name = q.name; project.w = q.w; project.h = q.h; project.fps = q.fps; project.dur = q.dur; project.codec = q.codec; project.bitrate = q.bitrate; project.bg = q.bg
+            project.layers.clear(); project.layers.addAll(q.layers); project.tracks.clear(); project.tracks.addAll(q.tracks)
+            comp.invalidate()
+        }
+        if (layer == null) selected = project.layers.firstOrNull()?.id ?: ""
+        touch()
+    }
+    fun undo() { if (undoIdx > 0) { undoIdx--; restore(undo[undoIdx]) } }
+    fun redo() { if (undoIdx < undo.size - 1) { undoIdx++; restore(undo[undoIdx]) } }
+    val canUndo get() = undoIdx > 0
+    val canRedo get() = undoIdx < undo.size - 1
+    fun saveNow() { project.mode = mode; try { Repo.save(ctx, project) } catch (e: Exception) {} }
+
+    // ---------------------------------------------------------------- rendering
+    fun previewScale(): Float {
+        val maxW = when (Prefs.quality) { 1 -> 480; 2 -> 960; 3 -> 1440; else -> when (Prefs.tier) { 0 -> 640; 1 -> 960; else -> 1280 } }
+        return min(1f, maxW.toFloat() / max(project.w, project.h)).coerceAtLeast(0.1f)
+    }
+    private fun renderNow() {
+        try {
+            val f = frame.coerceIn(0, max(0, project.dur - 1)); val t0 = System.nanoTime()
+            val h = synchronized(lock) { comp.render(f, previewScale()) }
+            val w = Native.nWidth(h); val hh = Native.nHeight(h)
+            bmpI = 1 - bmpI
+            var b = bmps[bmpI]; if (b == null || b.width != w || b.height != hh) { b = Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888); bmps[bmpI] = b }
+            Native.nToBitmap(h, b!!, Prefs.exposure)
+            if (Prefs.showScopes && mode == 1 && (++scopeCounter % 2 == 0 || !playing)) {
+                val W = 256; val Hh = 128; val ints = IntArray(W * Hh); Native.nScope(h, scopeKind, ints, W, Hh)
+                scopeBmp = Bitmap.createBitmap(ints, W, Hh, Bitmap.Config.ARGB_8888).asImageBitmap()
+            }
+            Native.nFree(h)
+            previewW = w; previewH = hh; preview = b.asImageBitmap(); renderMs = (System.nanoTime() - t0) / 1e6f
+        } catch (e: Throwable) { message = "Render error: ${e.message}" }
+    }
+
+    // ---------------------------------------------------------------- playback
+    private var playJob: Job? = null
+    fun togglePlay() {
+        playing = !playing; playJob?.cancel()
+        if (playing) playJob = scope.launch {
+            var last = System.nanoTime(); var acc = 0.0
+            while (isActive && playing) {
+                delay(4)
+                val now = System.nanoTime(); acc += (now - last) / 1e9 * project.fps; last = now
+                if (acc >= 1.0) { val adv = acc.toInt(); acc -= adv; frame = if (frame + adv >= project.dur) 0 else frame + adv; requestRender() }
+            }
+        }
+    }
+    fun seek(f: Int) { frame = f.coerceIn(0, max(0, project.dur - 1)); requestRender() }
+
+    // ---------------------------------------------------------------- layers
+    private fun newId() = UUID.randomUUID().toString().take(8)
+    private fun fit(l: Layer) {
+        l.ax.base = l.natW / 2f; l.ay.base = l.natH / 2f; l.px.base = project.w / 2f; l.py.base = project.h / 2f
+        val s = min(project.w.toFloat() / l.natW, project.h.toFloat() / l.natH); l.sx.base = s; l.sy.base = s
+    }
+    private fun place(len: Int): Int = if (mode == 0) project.layers.filter { it.type == LT.VIDEO || it.type == LT.IMAGE || it.type == LT.SEQ }.maxOfOrNull { it.outF } ?: 0 else frame
+    private fun addLayer(l: Layer) {
+        synchronized(lock) { project.layers.add(l); if (l.outF > project.dur) project.dur = l.outF }
+        selected = l.id; touch(); commit()
+    }
+    fun addSolid(color: Int, name: String = "Solid") {
+        val l = Layer(newId()); l.name = name; l.type = LT.SOLID; l.color = color; l.natW = project.w; l.natH = project.h
+        l.px.base = project.w / 2f; l.py.base = project.h / 2f; l.ax.base = project.w / 2f; l.ay.base = project.h / 2f; l.inF = frame; l.outF = max(project.dur, frame + 90); addLayer(l)
+    }
+    fun addText(text: String) {
+        val l = Layer(newId()); l.name = "Text"; l.type = LT.TEXT; l.text = text; l.color = 0xFFFFFFFF.toInt(); l.natW = project.w; l.natH = project.h
+        l.px.base = project.w / 2f; l.py.base = project.h / 2f; l.ax.base = project.w / 2f; l.ay.base = project.h / 2f; l.inF = frame; l.outF = frame + 90; addLayer(l)
+    }
+    fun addShape(ellipse: Boolean) {
+        val l = Layer(newId()); l.name = if (ellipse) "Ellipse" else "Rectangle"; l.type = LT.SHAPE; l.shape = if (ellipse) 1 else 0; l.color = 0xFFFF4FB8.toInt(); l.natW = project.w; l.natH = project.h
+        l.px.base = project.w / 2f; l.py.base = project.h / 2f; l.ax.base = project.w / 2f; l.ay.base = project.h / 2f; l.inF = frame; l.outF = frame + 90; addLayer(l)
+    }
+    fun addAdjustment() {
+        val l = Layer(newId()); l.name = "Adjustment"; l.type = LT.ADJ; l.natW = project.w; l.natH = project.h; l.inF = frame; l.outF = max(project.dur, frame + 90); addLayer(l)
+    }
+    fun addEffect(type: String) {
+        val l = layer ?: return; edit { l.effects.add(Effect(type)) }; commit()
+    }
+
+    /** Copies picked files into the project and creates layers (several images with the same extension become a sequence). */
+    fun importUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        busy = "Importing…"; progress = 0f
+        scope.launch(Dispatchers.IO) {
+            try {
+                val dir = Repo.media(ctx, project.id)
+                val files = uris.mapIndexed { i, u -> val f = Media.copyIn(ctx, u, dir, Media.displayName(ctx, u)); progress = (i + 1f) / uris.size; f }
+                val imgs = files.filter { Media.kind(it) == LT.IMAGE }
+                val asSeq = imgs.size > 1 && imgs.map { it.extension.lowercase() }.toSet().size == 1
+                if (asSeq) {
+                    val seqDir = File(dir, "seq_${newId()}").also { it.mkdirs() }
+                    val sorted = imgs.sortedBy { it.name }; sorted.forEach { it.renameTo(File(seqDir, it.name)) }
+                    val first = File(seqDir, sorted.first().name); val sz = Media.imageSize(first)
+                    if (sz != null) withContext(Dispatchers.Main) {
+                        val l = Layer(newId()); l.name = "Sequence (${sorted.size})"; l.type = LT.SEQ; l.src = seqDir.path; l.natW = sz[0]; l.natH = sz[1]
+                        fit(l); l.inF = place(sorted.size); l.outF = l.inF + sorted.size; addLayer(l)
+                    }
+                }
+                for (f in files) {
+                    if (asSeq && Media.kind(f) == LT.IMAGE) continue
+                    when (Media.kind(f)) {
+                        LT.VIDEO -> { val i = Media.videoInfo(f) ?: continue
+                            withContext(Dispatchers.Main) { val l = Layer(newId()); l.name = f.nameWithoutExtension; l.type = LT.VIDEO; l.src = f.path; l.natW = i[0]; l.natH = i[1]
+                                fit(l); l.inF = place(0); l.outF = l.inF + max(1, (i[2] / 1000f * project.fps).roundToInt()); addLayer(l) } }
+                        LT.IMAGE -> { val sz = Media.imageSize(f) ?: continue
+                            withContext(Dispatchers.Main) { val l = Layer(newId()); l.name = f.nameWithoutExtension; l.type = LT.IMAGE; l.src = f.path; l.natW = sz[0]; l.natH = sz[1]
+                                fit(l); l.inF = place(0); l.outF = l.inF + 150; addLayer(l) } }
+                        else -> withContext(Dispatchers.Main) { toast("Skipped ${f.name}: unsupported type") }
+                    }
+                }
+            } catch (e: Exception) { withContext(Dispatchers.Main) { toast("Import failed: ${e.message}") } }
+            finally { busy = null }
+        }
+    }
+
+    // ---------------------------------------------------------------- editing ops
+    fun split() {
+        val l = layer ?: return; val f = frame
+        if (f <= l.inF || f >= l.outF) { toast("Move the playhead inside the clip to split"); return }
+        val c = Layer.load(JSONObject(l.json().toString()).put("id", newId()))
+        c.name = l.name; c.inF = f; c.srcStart = l.srcStart + ((f - l.inF) * l.speed).roundToInt()
+        synchronized(lock) { l.outF = f; project.layers.add(project.layers.indexOf(l) + 1, c) }
+        selected = c.id; touch(); commit()
+    }
+    fun duplicate() { val l = layer ?: return
+        val c = Layer.load(JSONObject(l.json().toString()).put("id", newId())); c.name = l.name + " copy"
+        synchronized(lock) { project.layers.add(project.layers.indexOf(l) + 1, c) }; selected = c.id; touch(); commit() }
+    fun delete() { val l = layer ?: return
+        synchronized(lock) { project.layers.remove(l) }; selected = project.layers.lastOrNull()?.id ?: ""; touch(); commit() }
+    fun trimIn() { val l = layer ?: return; if (frame >= l.outF) return
+        l.srcStart += ((frame - l.inF) * l.speed).roundToInt(); l.inF = frame; touch(); commit() }
+    fun trimOut() { val l = layer ?: return; if (frame <= l.inF) return; l.outF = frame; touch(); commit() }
+    fun move(l: Layer, df: Int) { val d = max(df, -l.inF); l.inF += d; l.outF += d; if (l.outF > project.dur) project.dur = l.outF; touch() }
+    fun reorder(up: Boolean) { val l = layer ?: return; val i = project.layers.indexOf(l); val j = if (up) i + 1 else i - 1
+        if (j < 0 || j >= project.layers.size) return; synchronized(lock) { project.layers.removeAt(i); project.layers.add(j, l) }; touch(); commit() }
+    fun rippleClose() {   // close gaps between video clips (editor convenience)
+        val clips = project.layers.filter { it.type == LT.VIDEO || it.type == LT.IMAGE || it.type == LT.SEQ }.sortedBy { it.inF }
+        var t = 0; for (c in clips) { val len = c.outF - c.inF; c.inF = t; c.outF = t + len; t += len }
+        project.dur = max(30, t); touch(); commit()
+    }
+    fun setKey(a: Anim) { a.toggleKey(frame.toFloat()); touch(); commit() }
+    fun setProp(a: Anim, v: Float) { a.write(frame.toFloat(), v); touch() }
+
+    // ---------------------------------------------------------------- geometry helpers for tools
+    fun viewToProject(vx: Float, vy: Float, viewW: Float, viewH: Float): FloatArray = floatArrayOf(vx / viewW * project.w, vy / viewH * project.h)
+    private fun srcFor(l: Layer, f: Int) = synchronized(lock) { comp.source(l, f, previewScale()) }
+    private fun projToBuf(l: Layer, f: Int, s: Src, x: Float, y: Float): FloatArray? {
+        val m = M3.inv(comp.bufToProject(l, f, s.w, s.hh, false)) ?: return null; return M3.apply(m, x, y)
+    }
+
+    // ---------------------------------------------------------------- tracking
+    fun trackRange(forward: Boolean, frames: Int) {
+        val l = layer ?: return; if (pendingPts.size < 2) { toast("Tap the viewer to place track points first (Track tool)"); return }
+        val n = pendingPts.size / 2; val startF = frame; val startPts = pendingPts.toList().toFloatArray()
+        busy = "Tracking…"; progress = 0f
+        scope.launch(Dispatchers.Default) {
+            try {
+                val tr = Track(newId()); tr.name = "Track ${project.tracks.size + 1}"; tr.layerId = l.id; tr.startFrame = startF
+                tr.frames[startF] = startPts
+                var cur: FloatArray? = null; var refBuf: FloatArray? = null
+                var refSrc: Src? = null
+                synchronized(lock) {
+                    val s0 = comp.source(l, startF, previewScale())
+                    if (s0 != null) { refSrc = Src(Native.nClone(s0.h), s0.w, s0.hh)
+                        val b = FloatArray(n * 2); for (i in 0 until n) { val q = projToBuf(l, startF, s0, startPts[2 * i], startPts[2 * i + 1]) ?: floatArrayOf(0f, 0f); b[2 * i] = q[0]; b[2 * i + 1] = q[1] }
+                        cur = b; refBuf = b.copyOf() }
+                }
+                val step = if (forward) 1 else -1
+                var f = startF
+                for (k in 0 until frames) {
+                    if (cancelFlag) break
+                    val nf = f + step; if (nf < 0 || nf >= project.dur) break
+                    val rs = refSrc; val cb = cur; val rb = refBuf; if (rs == null || cb == null || rb == null) break
+                    var ok = true
+                    synchronized(lock) {
+                        val a = comp.source(l, f, previewScale()); val b = comp.source(l, nf, previewScale())
+                        if (a == null || b == null || a.w != rs.w || b.w != rs.w) { ok = false } else {
+                            val r1 = Native.nTrack(a.h, b.h, cb, null, 9, 4)
+                            val g = FloatArray(n * 2) { i -> r1[(i / 2) * 4 + (i % 2)] }
+                            val r2 = Native.nTrack(rs.h, b.h, rb, g, 9, 3)       // drift correction against the first frame
+                            val next = FloatArray(n * 2); var good = 0
+                            for (i in 0 until n) {
+                                val use2 = r2[4 * i + 3] > 0.5f && hypot(r2[4 * i] - r1[4 * i], r2[4 * i + 1] - r1[4 * i + 1]) < 3f
+                                val src = if (use2) r2 else r1; next[2 * i] = src[4 * i]; next[2 * i + 1] = src[4 * i + 1]; if (src[4 * i + 3] > 0.5f) good++
+                            }
+                            if (good == 0) ok = false
+                            cur = next
+                            val pr = FloatArray(n * 2)
+                            for (i in 0 until n) { val q = M3.apply(comp.bufToProject(l, nf, b.w, b.hh, false), next[2 * i], next[2 * i + 1]); pr[2 * i] = q[0]; pr[2 * i + 1] = q[1] }
+                            tr.frames[nf] = pr
+                        }
+                    }
+                    if (!ok) { withContext(Dispatchers.Main) { toast("Track lost at frame $nf") }; break }
+                    f = nf; progress = (k + 1f) / frames
+                }
+                refSrc?.let { Native.nFree(it.h) }
+                withContext(Dispatchers.Main) { synchronized(lock) { project.tracks.add(tr) }; pendingPts.clear(); touch(); commit(); toast("${tr.frames.size} frames tracked → ${tr.name}") }
+            } finally { busy = null }
+        }
+    }
+    fun attachToTrack(trackId: String, mode: Int) { val l = layer ?: return; l.linkTrack = trackId; l.linkMode = mode; touch(); commit() }
+
+    // ---------------------------------------------------------------- roto
+    fun addStroke(fg: Boolean, vx: Float, vy: Float, viewW: Float, viewH: Float, brushPx: Float) {
+        val l = layer ?: return; val s = srcFor(l, frame) ?: return
+        val pp = viewToProject(vx, vy, viewW, viewH); val q = projToBuf(l, frame, s, pp[0], pp[1]) ?: return
+        val m = comp.bufToProject(l, frame, s.w, s.hh, false); val k = sqrt(abs(m[0] * m[4] - m[1] * m[3])).coerceAtLeast(0.01f)
+        val r = brushPx / viewW * project.w / k
+        (if (fg) fgStrokes else bgStrokes).addAll(listOf(q[0], q[1], r))
+        strokeDisp.addAll(listOf(pp[0], pp[1], brushPx / viewW * project.w, if (fg) 1f else 0f))
+    }
+    fun rotoApply() {
+        val l = layer ?: return; if (fgStrokes.isEmpty()) { toast("Paint green strokes on the subject first"); return }
+        busy = "Segmenting…"
+        val fg = fgStrokes.toList().toFloatArray(); val bg = bgStrokes.toList().toFloatArray()
+        scope.launch(Dispatchers.Default) {
+            try {
+                synchronized(lock) {
+                    val s = comp.source(l, frame, previewScale())
+                    if (s != null) { val m = Native.nRotoSeg(s.h, fg, bg, 1f, 3f); comp.saveRoto(l, frame, m); Native.nFree(m) }
+                }
+                withContext(Dispatchers.Main) { l.roto = true; fgStrokes.clear(); bgStrokes.clear(); strokeDisp.clear(); touch(); commit() }
+            } finally { busy = null }
+        }
+    }
+    fun rotoPropagate(forward: Boolean, frames: Int) {
+        val l = layer ?: return; if (!comp.hasRoto(l, frame)) { toast("Create a matte on this frame first"); return }
+        busy = "Propagating matte…"; progress = 0f; val startF = frame
+        scope.launch(Dispatchers.Default) {
+            try {
+                var f = startF; val step = if (forward) 1 else -1
+                for (k in 0 until frames) {
+                    if (cancelFlag) break
+                    val nf = f + step; if (nf < l.inF || nf >= l.outF) break
+                    synchronized(lock) {
+                        val a = comp.source(l, f, previewScale()); val b = comp.source(l, nf, previewScale())
+                        if (a != null && b != null && a.w == b.w) {
+                            val prevM = comp.rotoMatte(l, f, a.w, a.hh)
+                            if (prevM != 0L) { val m = Native.nRotoProp(a.h, b.h, prevM, max(3f, a.w / 60f), 3f); comp.saveRoto(l, nf, m); Native.nFree(m); Native.nFree(prevM) }
+                        }
+                    }
+                    f = nf; progress = (k + 1f) / frames
+                }
+                withContext(Dispatchers.Main) { touch(); commit() }
+            } finally { busy = null }
+        }
+    }
+    fun clearStrokes() { fgStrokes.clear(); bgStrokes.clear(); strokeDisp.clear() }
+    /** Bakes an auto-generated depth map into a hidden image layer (grey = depth) and links it to the selected layer. */
+    fun makeDepthLayer() {
+        val l = layer ?: return; busy = "Generating depth map…"
+        scope.launch(Dispatchers.Default) {
+            try {
+                var path: File? = null; var sw = 0; var sh = 0
+                synchronized(lock) {
+                    val s = comp.source(l, frame, previewScale())
+                    if (s != null) {
+                        val d = Native.nDepthGen(s.h, floatArrayOf(1f, 0.6f, 0.3f, 0f, max(4f, s.w / 120f))); val g = Native.nGrayView(d)
+                        val bmp = Bitmap.createBitmap(s.w, s.hh, Bitmap.Config.ARGB_8888); Native.nToBitmap(g, bmp, 0f)
+                        path = File(Repo.media(ctx, project.id), "depth_${newId()}.png"); path!!.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                        bmp.recycle(); Native.nFree(g); Native.nFree(d); sw = s.w; sh = s.hh
+                    }
+                }
+                val f = path
+                withContext(Dispatchers.Main) {
+                    if (f != null) {
+                        val d = Layer(newId()); d.name = "Depth of ${l.name}"; d.type = LT.IMAGE; d.src = f.path; d.natW = l.natW; d.natH = l.natH; d.visible = false
+                        d.inF = l.inF; d.outF = l.outF; d.px.base = l.px.base; d.py.base = l.py.base; d.ax.base = l.ax.base; d.ay.base = l.ay.base; d.sx.base = l.sx.base; d.sy.base = l.sy.base
+                        synchronized(lock) { project.layers.add(project.layers.indexOf(l), d) }
+                        l.depthRef = d.id; touch(); commit(); toast("Depth layer created (hidden). Toggle its eye in Layers to inspect it.")
+                    } else toast("Could not read this layer")
+                }
+            } finally { busy = null }
+        }
+    }
+    fun rotoClear() { val l = layer ?: return; l.roto = false; Repo.roto(ctx, project.id).listFiles()?.filter { it.name.startsWith(l.id + "_") }?.forEach { it.delete() }; touch(); commit() }
+
+    // ---------------------------------------------------------------- export
+    fun exportVideo() {
+        busy = "Rendering video…"; progress = 0f; cancelFlag = false; saveNow()
+        scope.launch(Dispatchers.Default) {
+            val out = File(Repo.exports(ctx), "${project.name.replace(Regex("[^A-Za-z0-9 _-]"), "_")}_${System.currentTimeMillis() / 1000}.mp4")
+            val err = Exporter.encode(ctx, project, out, { cancelFlag }) { progress = it }
+            withContext(Dispatchers.Main) { busy = null; if (err == null) { lastExport = out; toast("Export finished: ${out.name}") } else toast("Export failed: $err") }
+        }
+    }
+    fun exportSequence(exr: Boolean) {
+        busy = if (exr) "Writing EXR sequence…" else "Writing PNG sequence…"; progress = 0f; cancelFlag = false
+        scope.launch(Dispatchers.Default) {
+            val dir = File(Repo.exports(ctx), "${project.name.replace(Regex("[^A-Za-z0-9 _-]"), "_")}_${if (exr) "exr" else "png"}_${System.currentTimeMillis() / 1000}")
+            val err = Exporter.sequence(ctx, project, dir, exr, { cancelFlag }) { progress = it }
+            withContext(Dispatchers.Main) { busy = null; toast(err ?: "Sequence saved to ${dir.name}") }
+        }
+    }
+    /** Lossless smart export: stream-copies the video clips (in timeline order) without re-rendering. */
+    fun exportLossless() {
+        val clips = project.layers.filter { it.type == LT.VIDEO }.sortedBy { it.inF }
+        if (clips.isEmpty()) { toast("Add a video clip first"); return }
+        busy = "Cutting without re-encoding…"; progress = 0f
+        scope.launch(Dispatchers.IO) {
+            try {
+                val segs = clips.map { c ->
+                    val keys = Cutter.keyframes(c.src)
+                    val s = (c.srcStart / project.fps * 1e6).toLong(); val e = ((c.srcStart + (c.outF - c.inF) * c.speed) / project.fps * 1e6).toLong()
+                    Cutter.Seg(c.src, Cutter.snap(keys, s, false), e)
+                }
+                val out = File(Repo.exports(ctx), "${project.name.replace(Regex("[^A-Za-z0-9 _-]"), "_")}_lossless_${System.currentTimeMillis() / 1000}.mp4")
+                val ok = Cutter.cutAndJoin(segs, out.path) { progress = it }
+                withContext(Dispatchers.Main) { if (ok) { lastExport = out; toast("Lossless cut saved: ${out.name} (cuts snap to key frames)") } else toast("Lossless cut failed — clips may use different codecs") }
+            } finally { busy = null }
+        }
+    }
+
+    fun release() { playing = false; playJob?.cancel(); trigger.close(); saveNow(); synchronized(lock) { comp.release() } }
+}

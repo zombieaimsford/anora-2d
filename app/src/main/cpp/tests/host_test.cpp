@@ -1,0 +1,94 @@
+// Host-side sanity tests for the engine (g++ -O2 -std=c++17 -Ivendor -I. tests/host_test.cpp exr_impl.cpp vendor/miniz.c)
+#include <cstdio>
+#include <cstdlib>
+#include "../vision.h"
+#include "../exr_io.h"
+using namespace an;
+static int fails = 0;
+#define CHECK(c, msg) do { if (!(c)) { printf("FAIL: %s\n", msg); fails++; } else printf("ok:   %s\n", msg); } while (0)
+
+static Buf makeScene(int w, int h, int ox = 0, int oy = 0) {
+  Buf b(w, h, 4);
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+    float* p = b.px(x, y);
+    float dx = x - (w / 2 + ox), dy = y - (h / 2 + oy);
+    bool in = dx * dx + dy * dy < (h / 4.f) * (h / 4.f);
+    float tex = 0.5f + 0.4f * std::sin((x - ox) * 0.35f) * std::cos((y - oy) * 0.3f);
+    float r = in ? dec(0.8f * tex + 0.1f) : 0.02f, g = in ? dec(0.6f * tex + 0.15f) : 0.65f, bl = in ? dec(0.5f * tex + 0.1f) : 0.05f;
+    p[0] = r; p[1] = g; p[2] = bl; p[3] = 1;
+  }
+  return b;
+}
+int main() {
+  g_threads = 2;
+  // gaussian keeps energy
+  { Buf b(64, 64, 4); for (size_t i = 0; i < b.d.size(); i++) b.d[i] = (i / 4 % 64 < 32) ? 1.f : 0.f;
+    double s0 = 0; for (float v : b.d) s0 += v; gaussian(b.d.data(), 64, 64, 4, 5.f); double s1 = 0; for (float v : b.d) s1 += v;
+    CHECK(std::fabs(s0 - s1) / s0 < 0.02, "gaussian preserves energy"); }
+  // keyer: green screen + disc
+  { Buf b = makeScene(160, 120); keyer(b, nullptr, std::vector<float>{0, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 2, 0}.data());
+    float c = b.px(80, 60)[3], o = b.px(3, 3)[3];
+    printf("      alpha centre=%.3f corner=%.3f\n", c, o);
+    CHECK(c > 0.95f && o < 0.05f, "keyer: disc opaque, screen transparent");
+    float spill = b.px(80, 60)[1] - std::max(b.px(80, 60)[0], b.px(80, 60)[2]);
+    CHECK(spill < 0.2f, "keyer: no green spill in subject"); }
+  // tracker: shifted scene
+  { Buf a = makeScene(160, 120), b = makeScene(160, 120, 3, 2);
+    auto pa = buildPyr(a, 3), pb = buildPyr(b, 3); float out[3];
+    bool ok = lkTrack(pa, pb, 80.f, 60.f, 80.f, 60.f, 9, 25, out);
+    printf("      track -> (%.2f, %.2f) err %.4f\n", out[0], out[1], out[2]);
+    CHECK(ok && std::fabs(out[0] - 83.f) < 0.6f && std::fabs(out[1] - 62.f) < 0.6f, "LK tracker recovers (3,2) shift"); }
+  // block flow
+  { Buf a = makeScene(160, 120), b = makeScene(160, 120, 4, 0); Buf f = blockFlow(a, b);
+    printf("      flow centre = (%.2f, %.2f)\n", f.px(80, 60)[0], f.px(80, 60)[1]);
+    CHECK(f.px(80, 60)[0] > 2.0f, "block flow sees rightward motion"); }
+  // similarity + homography
+  { float pa[8] = {0, 0, 10, 0, 10, 10, 0, 10}, pb[8], o[4]; float s = 2, th = 0.5f;
+    for (int i = 0; i < 4; i++) { pb[2*i] = s*(std::cos(th)*pa[2*i]-std::sin(th)*pa[2*i+1])+5; pb[2*i+1] = s*(std::sin(th)*pa[2*i]+std::cos(th)*pa[2*i+1])-3; }
+    similarity(pa, pb, 4, o);
+    CHECK(std::fabs(o[0]-2)<1e-3 && std::fabs(o[1]-0.5f)<1e-3 && std::fabs(o[2]-5)<1e-2 && std::fabs(o[3]+3)<1e-2, "similarity solve");
+    float H[9]; bool ok = homography4(pa, pb, H); float x = 5, y = 5, wq = H[6]*x+H[7]*y+H[8];
+    float u = (H[0]*x+H[1]*y+H[2])/wq, v = (H[3]*x+H[4]*y+H[5])/wq;
+    float eu = s*(std::cos(th)*5-std::sin(th)*5)+5, ev = s*(std::sin(th)*5+std::cos(th)*5)-3;
+    CHECK(ok && std::fabs(u-eu)<1e-2 && std::fabs(v-ev)<1e-2, "homography maps centre correctly"); }
+  // blend identity + translate
+  { Buf d(32, 32, 4), s(32, 32, 4); for (size_t i = 0; i < s.d.size(); i++) s.d[i] = (i % 4 == 3) ? 1.f : 0.5f;
+    float id[9] = {1,0,0, 0,1,0, 0,0,1}; blendLayer(d, s, id, 1.f, 0, nullptr);
+    CHECK(std::fabs(d.px(10,10)[0]-0.5f)<1e-4, "blend identity");
+    Buf d2(32, 32, 4); float tr[9] = {1,0,-8, 0,1,0, 0,0,1}; blendLayer(d2, s, tr, 1.f, 0, nullptr);
+    CHECK(d2.px(4,10)[3]<0.01f && d2.px(20,10)[3]>0.99f, "blend translate leaves empty area"); }
+  // colour grade identity
+  { Buf b = makeScene(32, 32); Buf c = b; std::vector<float> P(16 + 1024, 0.f);
+    P[3]=1; P[4]=1; P[8]=P[9]=P[10]=1; P[11]=P[12]=P[13]=1; P[14]=1;
+    for (int k=0;k<4;k++) for (int i=0;i<256;i++) P[16+k*256+i]=i/255.f;
+    colorGrade(c, P.data()); double e=0; for (size_t i=0;i<b.d.size();i++) e=std::max(e,(double)std::fabs(b.d[i]-c.d[i]));
+    printf("      grade identity max err %.5f\n", e); CHECK(e < 0.01, "colour grade identity"); }
+  // depth + lens blur run
+  { Buf b = makeScene(160, 120); float dp[5] = {1, 1, 0.5f, 0, 4}; Buf d = depthFromImage(b, dp);
+    CHECK(d.c == 1 && d.d.size() == b.n(), "depth map generated");
+    float lp[8] = {0.2f, 0.05f, 0.3f, 8, 6, 0, 0.5f, 24}; Buf o = lensBlur(b, d, lp);
+    float dg[4] = {0.2f, 0.05f, 0.3f, 6}; Buf o2 = depthGaussian(b, d, dg);
+    CHECK(o.d.size() == b.d.size() && o2.d.size() == b.d.size(), "lens blur + depth gaussian run"); }
+  // lens distortion identity
+  { Buf b = makeScene(64, 64); float P[10] = {0,0,0,0,0,0.5f,0.5f,1,0,0}; Buf o = lensDistort(b, P);
+    CHECK(std::fabs(o.px(30,30)[1]-b.px(30,30)[1])<1e-3, "lens distortion identity"); }
+  // roto
+  { Buf b = makeScene(96, 72); float fgS[3] = {48, 36, 6}; float bgS[6] = {5, 5, 5, 90, 66, 5};
+    Buf a = rotoSegment(b, fgS, 1, bgS, 2, RotoOpts());
+    printf("      roto centre=%.2f corner=%.2f\n", a.px(48,36)[0], a.px(4,4)[0]);
+    CHECK(a.px(48,36)[0] > 0.9f && a.px(4,4)[0] < 0.1f, "roto segmentation"); }
+  // mask polygon
+  { Buf m(40, 40, 1); float sq[8] = {10,10, 30,10, 30,30, 10,30}; rasterPoly(m, sq, 4, 0, false, 0);
+    CHECK(m.d[20*40+20] > 0.99f && m.d[2*40+2] < 0.01f, "polygon mask"); }
+  // EXR round trip
+  { Buf b = makeScene(40, 30); b.px(5,5)[0] = 7.5f; std::string err;
+    bool s = exrSave(b, "/tmp/an_test.exr", false, err);
+    std::vector<std::string> names; int w=0,h=0; bool c = exrChannels("/tmp/an_test.exr", names, w, h, err);
+    std::string m[4] = {"R","G","B","A"}; Buf l; bool ld = exrLoad("/tmp/an_test.exr", m, l, err);
+    printf("      exr: save=%d chans=%zu load=%d %s\n", s, names.size(), ld, err.c_str());
+    CHECK(s && c && ld && w == 40 && std::fabs(l.px(5,5)[0] - 7.5f) < 1e-4, "EXR float round trip (HDR value kept)"); }
+  // scopes
+  { Buf b = makeScene(64, 64); std::vector<uint32_t> o(128*64); for (int k=0;k<4;k++) scope(b, k, o.data(), 128, 64); CHECK(true, "scopes run"); }
+  printf(fails ? "\n%d FAILED\n" : "\nALL PASSED\n", fails);
+  return fails;
+}

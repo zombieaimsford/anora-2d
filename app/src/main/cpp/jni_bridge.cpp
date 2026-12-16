@@ -1,0 +1,214 @@
+#include <jni.h>
+#include <android/bitmap.h>
+#include <chrono>
+#include <string>
+#include "vision.h"
+#include "exr_io.h"
+
+using namespace an;
+#define FN(ret, name) extern "C" JNIEXPORT ret JNICALL Java_app_anora2d_Native_##name
+static inline Buf* B(jlong h) { return reinterpret_cast<Buf*>(h); }
+static inline jlong H(Buf* b) { return reinterpret_cast<jlong>(b); }
+
+struct FA { JNIEnv* e; jfloatArray a; float* p; int n;
+  FA(JNIEnv* e_, jfloatArray a_) : e(e_), a(a_), p(nullptr), n(0) { if (a) { n = e->GetArrayLength(a); p = e->GetFloatArrayElements(a, nullptr); } }
+  ~FA() { if (p) e->ReleaseFloatArrayElements(a, p, JNI_ABORT); } };
+static jfloatArray mkArr(JNIEnv* e, const std::vector<float>& v) {
+  jfloatArray r = e->NewFloatArray((jsize)v.size());
+  if (!v.empty()) e->SetFloatArrayRegion(r, 0, (jsize)v.size(), v.data());
+  return r;
+}
+static std::string str(JNIEnv* e, jstring s) { const char* c = e->GetStringUTFChars(s, nullptr); std::string r = c; e->ReleaseStringUTFChars(s, c); return r; }
+static std::string g_err;
+
+FN(void, nSetThreads)(JNIEnv*, jclass, jint n) { g_threads = std::max(1, std::min(8, (int)n)); }
+FN(jlong, nCreate)(JNIEnv*, jclass, jint w, jint h, jint c) { return H(new Buf(w, h, c)); }
+FN(void, nFree)(JNIEnv*, jclass, jlong h) { delete B(h); }
+FN(jlong, nClone)(JNIEnv*, jclass, jlong h) { return H(new Buf(*B(h))); }
+FN(jint, nWidth)(JNIEnv*, jclass, jlong h) { return B(h)->w; }
+FN(jint, nHeight)(JNIEnv*, jclass, jlong h) { return B(h)->h; }
+FN(void, nFill)(JNIEnv*, jclass, jlong h, jfloat r, jfloat g, jfloat b, jfloat a) {
+  Buf* x = B(h); for (size_t i = 0; i < x->n(); i++) { float* p = &x->d[i * x->c]; if (x->c == 4) { p[0] = r * a; p[1] = g * a; p[2] = b * a; p[3] = a; } else p[0] = r; }
+}
+FN(jlong, nDown2)(JNIEnv*, jclass, jlong h) { return H(new Buf(down2(*B(h)))); }
+
+// Android ARGB_8888 bitmaps are premultiplied sRGB.
+FN(jboolean, nFromBitmap)(JNIEnv* e, jclass, jlong h, jobject bmp) {
+  AndroidBitmapInfo info; void* px;
+  if (AndroidBitmap_getInfo(e, bmp, &info) < 0 || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return JNI_FALSE;
+  Buf* b = B(h);
+  if ((int)info.width != b->w || (int)info.height != b->h) return JNI_FALSE;
+  if (AndroidBitmap_lockPixels(e, bmp, &px) < 0) return JNI_FALSE;
+  static float lut8[256]; static bool init = false;
+  if (!init) { for (int i = 0; i < 256; i++) lut8[i] = dec(i / 255.f); init = true; }
+  parallel_for(b->h, [&](int y0, int y1) {
+    for (int y = y0; y < y1; y++) {
+      const uint8_t* row = (const uint8_t*)px + (size_t)y * info.stride;
+      for (int x = 0; x < b->w; x++) {
+        const uint8_t* s = row + x * 4; float* d = b->px(x, y);
+        float a = s[3] / 255.f;
+        if (s[3] == 255) { d[0] = lut8[s[0]]; d[1] = lut8[s[1]]; d[2] = lut8[s[2]]; d[3] = 1.f; }
+        else if (s[3] == 0) { d[0] = d[1] = d[2] = d[3] = 0; }
+        else { float ia = 255.f / s[3]; for (int k = 0; k < 3; k++) d[k] = dec(std::min(1.f, s[k] * ia / 255.f)) * a; d[3] = a; }
+      }
+    }
+  });
+  AndroidBitmap_unlockPixels(e, bmp);
+  return JNI_TRUE;
+}
+FN(jboolean, nToBitmap)(JNIEnv* e, jclass, jlong h, jobject bmp, jfloat exposure) {
+  AndroidBitmapInfo info; void* px;
+  if (AndroidBitmap_getInfo(e, bmp, &info) < 0 || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return JNI_FALSE;
+  Buf* b = B(h);
+  if ((int)info.width != b->w || (int)info.height != b->h) return JNI_FALSE;
+  if (AndroidBitmap_lockPixels(e, bmp, &px) < 0) return JNI_FALSE;
+  float ev = std::exp2(exposure);
+  parallel_for(b->h, [&](int y0, int y1) {
+    for (int y = y0; y < y1; y++) {
+      uint8_t* row = (uint8_t*)px + (size_t)y * info.stride;
+      for (int x = 0; x < b->w; x++) {
+        const float* s = b->px(x, y); uint8_t* d = row + x * 4;
+        float a = clamp01(s[3]);
+        if (a <= 1e-6f) { d[0] = d[1] = d[2] = d[3] = 0; continue; }
+        float ia = ev / s[3];
+        for (int k = 0; k < 3; k++) d[k] = (uint8_t)(clamp01(enc(s[k] * ia)) * a * 255.f + 0.5f);
+        d[3] = (uint8_t)(a * 255.f + 0.5f);
+      }
+    }
+  });
+  AndroidBitmap_unlockPixels(e, bmp);
+  return JNI_TRUE;
+}
+// RGBA -> planar/semi-planar YUV 4:2:0 (BT.709 limited range) straight into MediaCodec image planes.
+FN(void, nToYuv)(JNIEnv* e, jclass, jlong h, jobject yb, jint ys, jobject ub, jint us, jint up, jobject vb, jint vs, jint vp) {
+  Buf* b = B(h);
+  uint8_t* Y = (uint8_t*)e->GetDirectBufferAddress(yb); uint8_t* U = (uint8_t*)e->GetDirectBufferAddress(ub); uint8_t* V = (uint8_t*)e->GetDirectBufferAddress(vb);
+  parallel_for(b->h / 2, [&](int y0, int y1) {
+    for (int cy = y0; cy < y1; cy++)
+      for (int cx = 0; cx < b->w / 2; cx++) {
+        float su = 0, sv = 0;
+        for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+          int x = cx * 2 + i, y = cy * 2 + j; const float* p = b->px(x, y);
+          float r = clamp01(enc(p[0])), g = clamp01(enc(p[1])), bl = clamp01(enc(p[2]));
+          float yy = 0.2126f * r + 0.7152f * g + 0.0722f * bl;
+          Y[(size_t)y * ys + x] = (uint8_t)(16.f + 219.f * yy + 0.5f);
+          su += (bl - yy) / 1.8556f; sv += (r - yy) / 1.5748f;
+        }
+        U[(size_t)cy * us + cx * up] = (uint8_t)(128.f + 224.f * su * 0.25f + 0.5f);
+        V[(size_t)cy * vs + cx * vp] = (uint8_t)(128.f + 224.f * sv * 0.25f + 0.5f);
+      }
+  });
+}
+
+// ---- EXR / render passes
+FN(jobjectArray, nExrChannels)(JNIEnv* e, jclass, jstring path) {
+  std::vector<std::string> n; int w, h; g_err.clear();
+  bool ok = exrChannels(str(e, path).c_str(), n, w, h, g_err);
+  jclass sc = e->FindClass("java/lang/String");
+  jobjectArray r = e->NewObjectArray(ok ? (jsize)n.size() + 2 : 0, sc, nullptr);
+  if (ok) { e->SetObjectArrayElement(r, 0, e->NewStringUTF(std::to_string(w).c_str())); e->SetObjectArrayElement(r, 1, e->NewStringUTF(std::to_string(h).c_str()));
+    for (size_t i = 0; i < n.size(); i++) e->SetObjectArrayElement(r, (jsize)i + 2, e->NewStringUTF(n[i].c_str())); }
+  return r;
+}
+FN(jlong, nLoadExr)(JNIEnv* e, jclass, jstring path, jstring r, jstring g, jstring b, jstring a) {
+  std::string names[4] = {str(e, r), str(e, g), str(e, b), str(e, a)};
+  Buf* out = new Buf(); g_err.clear();
+  if (!exrLoad(str(e, path).c_str(), names, *out, g_err)) { delete out; return 0; }
+  return H(out);
+}
+FN(jboolean, nSaveExr)(JNIEnv* e, jclass, jlong h, jstring path, jboolean half) { g_err.clear(); return exrSave(*B(h), str(e, path).c_str(), half, g_err); }
+FN(jstring, nLastError)(JNIEnv* e, jclass) { return e->NewStringUTF(g_err.c_str()); }
+
+// ---- compositing primitives
+FN(void, nBlend)(JNIEnv* e, jclass, jlong dst, jlong src, jfloatArray inv, jfloat opacity, jint mode, jlong mask) {
+  FA m(e, inv); blendLayer(*B(dst), *B(src), m.p, opacity, mode, mask ? B(mask) : nullptr);
+}
+FN(void, nMaskPoly)(JNIEnv* e, jclass, jlong mask, jfloatArray pts, jfloat feather, jboolean invert, jint mode) {
+  FA p(e, pts); rasterPoly(*B(mask), p.p, p.n / 2, feather, invert, mode);
+}
+FN(void, nMultiplyAlpha)(JNIEnv*, jclass, jlong img, jlong matte, jboolean invert) {  // matte: 1 channel, same size
+  Buf* b = B(img); Buf* m = B(matte);
+  if (m->w != b->w || m->h != b->h) return;
+  for (size_t i = 0; i < b->n(); i++) { float a = m->d[i * m->c]; if (invert) a = 1 - a; for (int k = 0; k < 4; k++) b->d[i * 4 + k] *= a; }
+}
+FN(jlong, nResizeMatte)(JNIEnv*, jclass, jlong h, jint w, jint hh) {
+  Buf* s = B(h); Buf* o = new Buf(w, hh, 1); o->d = resizePlane(s->d, s->w, s->h, w, hh); return H(o);
+}
+FN(jlong, nChannel)(JNIEnv*, jclass, jlong h, jint ch) {  // extract one channel as a 1-ch buffer
+  Buf* s = B(h); Buf* o = new Buf(s->w, s->h, 1); for (size_t i = 0; i < s->n(); i++) o->d[i] = s->d[i * s->c + ch]; return H(o);
+}
+FN(void, nNormalize)(JNIEnv*, jclass, jlong h, jboolean invert) {  // percentile stretch (for Z passes)
+  Buf* b = B(h); normalizePct(b->d, 0.01f, 0.99f); if (invert) for (auto& v : b->d) v = 1 - v;
+}
+FN(jboolean, nMatteToBitmap)(JNIEnv* e, jclass, jlong h, jobject bmp) {  // 1-ch matte -> grey RGBA bytes (no transfer curve)
+  AndroidBitmapInfo info; void* px; Buf* b = B(h);
+  if (AndroidBitmap_getInfo(e, bmp, &info) < 0 || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || (int)info.width != b->w || (int)info.height != b->h) return JNI_FALSE;
+  if (AndroidBitmap_lockPixels(e, bmp, &px) < 0) return JNI_FALSE;
+  for (int y = 0; y < b->h; y++) { uint8_t* row = (uint8_t*)px + (size_t)y * info.stride;
+    for (int x = 0; x < b->w; x++) { uint8_t v = (uint8_t)(clamp01(b->d[(size_t)y * b->w + x]) * 255.f + 0.5f); row[x * 4] = row[x * 4 + 1] = row[x * 4 + 2] = v; row[x * 4 + 3] = 255; } }
+  AndroidBitmap_unlockPixels(e, bmp); return JNI_TRUE;
+}
+FN(jlong, nMatteFromBitmap)(JNIEnv* e, jclass, jobject bmp) {
+  AndroidBitmapInfo info; void* px;
+  if (AndroidBitmap_getInfo(e, bmp, &info) < 0 || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return 0;
+  if (AndroidBitmap_lockPixels(e, bmp, &px) < 0) return 0;
+  Buf* b = new Buf(info.width, info.height, 1);
+  for (int y = 0; y < b->h; y++) { const uint8_t* row = (const uint8_t*)px + (size_t)y * info.stride; for (int x = 0; x < b->w; x++) b->d[(size_t)y * b->w + x] = row[x * 4] / 255.f; }
+  AndroidBitmap_unlockPixels(e, bmp); return H(b);
+}
+
+// ---- effects.  id: 1 key 2 gaussian 3 lens blur 4 depth gaussian 5 grade 6 distort 7 directional 8 vector blur
+FN(void, nEffect)(JNIEnv* e, jclass, jlong h, jint id, jfloatArray params, jlong aux) {
+  FA p(e, params); Buf* b = B(h);
+  switch (id) {
+    case 1: keyer(*b, aux ? B(aux) : nullptr, p.p); break;
+    case 2: gaussian(b->d.data(), b->w, b->h, 4, p.p[0]); break;
+    case 3: if (aux) { Buf o = lensBlur(*b, *B(aux), p.p); b->d.swap(o.d); } break;
+    case 4: if (aux) { Buf o = depthGaussian(*b, *B(aux), p.p); b->d.swap(o.d); } break;
+    case 5: colorGrade(*b, p.p); break;
+    case 6: { Buf o = lensDistort(*b, p.p); b->d.swap(o.d); } break;
+    case 7: directionalBlur(*b, p.p); break;
+    case 8: if (aux) { Buf f = blockFlow(*b, *B(aux)); vectorBlur(*b, f, p.p); } break;
+  }
+}
+FN(jlong, nDepthGen)(JNIEnv* e, jclass, jlong h, jfloatArray params) { FA p(e, params); return H(new Buf(depthFromImage(*B(h), p.p))); }
+FN(jlong, nGrayView)(JNIEnv*, jclass, jlong depth) {  // depth (1ch) -> displayable RGBA
+  Buf* d = B(depth); Buf* o = new Buf(d->w, d->h, 4);
+  for (size_t i = 0; i < d->n(); i++) { float v = clamp01(d->d[i]); o->d[i * 4] = o->d[i * 4 + 1] = o->d[i * 4 + 2] = v; o->d[i * 4 + 3] = 1; }
+  return H(o);
+}
+
+// ---- tracking / roto / scopes
+// pts: x,y pairs in A; guess: x,y pairs (or null) in B.  returns x,y,err,ok per point.
+FN(jfloatArray, nTrack)(JNIEnv* e, jclass, jlong a, jlong b, jfloatArray pts, jfloatArray guess, jint win, jint levels) {
+  FA p(e, pts), g(e, guess); int n = p.n / 2; Pyr pa = buildPyr(*B(a), levels), pb = buildPyr(*B(b), levels);
+  std::vector<float> out((size_t)n * 4);
+  for (int i = 0; i < n; i++) { float o[3]; float gx = g.p ? g.p[2 * i] : p.p[2 * i], gy = g.p ? g.p[2 * i + 1] : p.p[2 * i + 1];
+    bool ok = lkTrack(pa, pb, p.p[2 * i], p.p[2 * i + 1], gx, gy, win, 30, o);
+    out[4 * i] = o[0]; out[4 * i + 1] = o[1]; out[4 * i + 2] = o[2]; out[4 * i + 3] = ok ? 1.f : 0.f; }
+  return mkArr(e, out);
+}
+FN(jfloatArray, nSimilarity)(JNIEnv* e, jclass, jfloatArray a, jfloatArray b) {
+  FA pa(e, a), pb(e, b); float o[4]; similarity(pa.p, pb.p, std::min(pa.n, pb.n) / 2, o); return mkArr(e, std::vector<float>(o, o + 4));
+}
+FN(jfloatArray, nHomography)(JNIEnv* e, jclass, jfloatArray s, jfloatArray d) {
+  FA ps(e, s), pd(e, d); float H3[9]; if (!homography4(ps.p, pd.p, H3)) return mkArr(e, {}); return mkArr(e, std::vector<float>(H3, H3 + 9));
+}
+FN(jlong, nRotoSeg)(JNIEnv* e, jclass, jlong h, jfloatArray fg, jfloatArray bg, jfloat edge, jfloat refine) {
+  FA f(e, fg), g(e, bg); RotoOpts o; o.edge = edge; o.refineR = refine;
+  return H(new Buf(rotoSegment(*B(h), f.p, f.n / 3, g.p, g.n / 3, o)));
+}
+FN(jlong, nRotoProp)(JNIEnv*, jclass, jlong prev, jlong next, jlong alpha, jfloat band, jfloat refine) {
+  RotoOpts o; o.refineR = refine; return H(new Buf(rotoPropagate(*B(prev), *B(next), *B(alpha), band, o)));
+}
+FN(void, nScope)(JNIEnv* e, jclass, jlong h, jint kind, jintArray out, jint W, jint Hh) {
+  std::vector<uint32_t> tmp((size_t)W * Hh); scope(*B(h), kind, tmp.data(), W, Hh); e->SetIntArrayRegion(out, 0, W * Hh, (const jint*)tmp.data());
+}
+FN(jfloat, nBench)(JNIEnv*, jclass) {  // ms for a representative 640x360 workload -> used to tier the device
+  using clk = std::chrono::steady_clock;
+  Buf b(640, 360, 4); for (size_t i = 0; i < b.d.size(); i++) b.d[i] = (float)((i * 2654435761u) % 1000) / 1000.f;
+  auto t0 = clk::now(); gaussian(b.d.data(), b.w, b.h, 4, 12.f);
+  float P[10] = {0, 0, 0, 0, 0, 0.5f, 0.5f, 1, 0, 0}; Buf o = lensDistort(b, P);
+  float key[10] = {1, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 0, 0}; keyer(o, nullptr, key);
+  return std::chrono::duration<float, std::milli>(clk::now() - t0).count();
+}
