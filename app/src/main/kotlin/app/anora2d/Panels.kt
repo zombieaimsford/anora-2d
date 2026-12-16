@@ -360,7 +360,7 @@ fun CurveEditor(e: Effect, ch: Int, rev: Int, onChange: () -> Unit, onDone: () -
                 }
             }
         }
-        .pointerInput(ch) { androidx.compose.foundation.gestures.detectTapGestures(onLongPress = { o ->
+        .pointerInput(ch) { detectTapGestures(onLongPress = { o: Offset ->
             val c = e.curves[ch]; var best = -1; var bd = 40f * density
             for (i in 1 until c.size / 2 - 1) { val d = hypot(c[2 * i] * size.width - o.x, (1 - c[2 * i + 1]) * size.height - o.y); if (d < bd) { bd = d; best = i } }
             if (best > 0) { val l = c.toMutableList(); l.removeAt(2 * best + 1); l.removeAt(2 * best); e.curves[ch] = l.toFloatArray(); onChange(); onDone() } }) }

@@ -111,7 +111,7 @@ fun Viewer(ws: Workspace, modifier: Modifier) {
     val pal = LocalPal.current; val r = ws.rev; val p = ws.project; val t = ws.frame.toFloat()
     val ar = p.w.toFloat() / p.h
     BoxWithConstraints(modifier, contentAlignment = Alignment.Center) {
-        val w = min(maxWidth, maxHeight * ar); val h = w / ar
+        val w = minOf(maxWidth, maxHeight * ar); val h = w / ar
         var size by remember { mutableStateOf(IntSize(1, 1)) }
         val brush = 22f
         Box(Modifier.size(w, h).clip(RoundedCornerShape(12.dp)).onSizeChanged { size = it }
