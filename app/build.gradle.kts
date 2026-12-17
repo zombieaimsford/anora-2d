@@ -13,7 +13,7 @@ android {
         applicationId = "app.anora2d"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        versionCode = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
         versionName = "0.1.0"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -23,11 +23,19 @@ android {
             version = "3.22.1"
         }
     }
+    signingConfigs {
+        create("anora") {
+            storeFile = file("anora-release.jks")
+            storePassword = "anora2d-pass"
+            keyAlias = "anora"
+            keyPassword = "anora2d-pass"
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = false
-            // Signed with the debug key so the APK installs directly (no store signing set up yet).
-            signingConfig = signingConfigs.getByName("debug")
+            // Stable committed key so every build updates in place (no uninstall needed).
+            signingConfig = signingConfigs.getByName("anora")
         }
     }
     compileOptions {
