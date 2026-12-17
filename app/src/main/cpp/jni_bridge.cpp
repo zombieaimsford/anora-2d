@@ -163,7 +163,11 @@ FN(void, nEffect)(JNIEnv* e, jclass, jlong h, jint id, jfloatArray params, jlong
   FA p(e, params); Buf* b = B(h);
   switch (id) {
     case 1: keyer(*b, aux ? B(aux) : nullptr, p.p); break;
-    case 2: gaussian(b->d.data(), b->w, b->h, 4, p.p[0]); break;
+    case 2: { int k = p.n > 1 ? (int)p.p[1] : 0;
+      if (k <= 0) gaussian(b->d.data(), b->w, b->h, 4, p.p[0]);
+      else if (k == 1) boxBlur(b->d.data(), b->w, b->h, 4, (int)std::lround(p.p[0]));
+      else uniformBokeh(*b, p.p[0], k);
+      break; }
     case 3: if (aux) { Buf o = lensBlur(*b, *B(aux), p.p); b->d.swap(o.d); } break;
     case 4: if (aux) { Buf o = depthGaussian(*b, *B(aux), p.p); b->d.swap(o.d); } break;
     case 5: colorGrade(*b, p.p); break;

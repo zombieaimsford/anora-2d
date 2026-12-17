@@ -57,6 +57,8 @@ class ParamDef(val key: String, val label: String, val min: Float, val max: Floa
 class FxDef(val type: String, val title: String, val id: Int, val params: List<ParamDef>, val hint: String = "")
 
 object Fx {
+    val GAUSS_KINDS = listOf("Gaussian", "Box", "Disc", "Hexagon", "Lens bokeh", "Ring", "Square")
+    val LENS_KINDS = listOf("Lens (iris)", "Flat disc", "Box", "Gaussian", "Ring (mirror lens)")
     val list = listOf(
         FxDef("key", "Keyer (screen unmix)", 1, listOf(
             ParamDef("screen", "Screen: 0 auto, 1 green, 2 blue", 0f, 2f, 0f, 1f),
@@ -67,11 +69,12 @@ object Fx {
             ParamDef("temporal", "Temporal stability (uses previous frame)", 0f, 1f, 0.6f),
             ParamDef("custom", "custom", 0f, 1f, 0f, 1f), ParamDef("sr", "sr", 0f, 1f, 0.02f), ParamDef("sg", "sg", 0f, 1f, 0.65f), ParamDef("sb", "sb", 0f, 1f, 0.05f)),
             "Uses the layer's roto / AI matte as a hint. Pick the screen colour with the eyedropper for tricky lighting."),
-        FxDef("gauss", "Gaussian blur", 2, listOf(ParamDef("sigma", "Radius", 0f, 80f, 8f))),
+        FxDef("gauss", "Blur", 2, listOf(ParamDef("sigma", "Radius", 0f, 80f, 8f), ParamDef("kind", "kind", 0f, 6f, 0f, 1f)), "Choose the blur type: gaussian, box, or a camera-lens style disc, hexagon, bokeh, ring or square."),
         FxDef("lens", "Lens blur (depth of field)", 3, listOf(
             ParamDef("focus", "Focus depth", 0f, 1f, 0.3f), ParamDef("dof", "In-focus range", 0f, 0.5f, 0.05f), ParamDef("fall", "Falloff", 0.05f, 1f, 0.4f),
             ParamDef("maxr", "Max blur radius", 0f, 60f, 16f), ParamDef("blades", "Aperture blades (0 = round)", 0f, 9f, 0f, 1f),
-            ParamDef("rot", "Blade rotation", 0f, 6.28f, 0f), ParamDef("hl", "Highlight bloom", 0f, 6f, 1.5f), ParamDef("samples", "Quality (samples)", 8f, 128f, 32f, 1f)),
+            ParamDef("rot", "Blade rotation", 0f, 6.28f, 0f), ParamDef("hl", "Highlight bloom (Lens type)", 0f, 6f, 1.5f), ParamDef("samples", "Quality (samples)", 8f, 128f, 32f, 1f),
+            ParamDef("kind", "kind", 0f, 4f, 0f, 1f)),
             "Depth comes from the Depth layer picked below, or is generated automatically."),
         FxDef("dgauss", "Depth gaussian blur", 4, listOf(
             ParamDef("focus", "Focus depth", 0f, 1f, 0.3f), ParamDef("dof", "In-focus range", 0f, 0.5f, 0.05f), ParamDef("fall", "Falloff", 0.05f, 1f, 0.4f),

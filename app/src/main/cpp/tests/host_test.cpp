@@ -26,6 +26,12 @@ int main() {
   { Buf b(64, 64, 4); for (size_t i = 0; i < b.d.size(); i++) b.d[i] = (i / 4 % 64 < 32) ? 1.f : 0.f;
     double s0 = 0; for (float v : b.d) s0 += v; gaussian(b.d.data(), 64, 64, 4, 5.f); double s1 = 0; for (float v : b.d) s1 += v;
     CHECK(std::fabs(s0 - s1) / s0 < 0.02, "gaussian preserves energy"); }
+  // every blur kernel keeps average brightness and does not produce NaNs
+  { for (int k = 1; k <= 6; k++) { Buf b = makeScene(96, 72); double s0 = 0; for (float v : b.d) s0 += v;
+      uniformBokeh(b, 6.f, k); double s1 = 0; bool ok = true; for (float v : b.d) { s1 += v; if (!(v == v)) ok = false; }
+      char m[64]; snprintf(m, 64, "bokeh kind %d stable and energy-preserving", k); CHECK(ok && std::fabs(s0 - s1) / s0 < 0.08, m); }
+    Buf b = makeScene(96, 72); Buf c = b; uniformBokeh(b, 6.f, 3); uniformBokeh(c, 6.f, 6); double d = 0; for (size_t i = 0; i < b.d.size(); i++) d += std::fabs(b.d[i] - c.d[i]);
+    CHECK(d > 1.0, "hexagon and square kernels differ"); }
   // keyer: green screen + disc
   { Buf b = makeScene(160, 120); keyer(b, nullptr, std::vector<float>{0, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 2, 0, 0, 0, 0, 0}.data());
     float c = b.px(80, 60)[3], o = b.px(3, 3)[3];
@@ -81,7 +87,7 @@ int main() {
   // depth + lens blur run
   { Buf b = makeScene(160, 120); float dp[5] = {1, 1, 0.5f, 0, 4}; Buf d = depthFromImage(b, dp);
     CHECK(d.c == 1 && d.d.size() == b.n(), "depth map generated");
-    float lp[8] = {0.2f, 0.05f, 0.3f, 8, 6, 0, 0.5f, 24}; Buf o = lensBlur(b, d, lp);
+    float lp[9] = {0.2f, 0.05f, 0.3f, 8, 6, 0, 0.5f, 24, 0}; Buf o = lensBlur(b, d, lp);
     float dg[4] = {0.2f, 0.05f, 0.3f, 6}; Buf o2 = depthGaussian(b, d, dg);
     CHECK(o.d.size() == b.d.size() && o2.d.size() == b.d.size(), "lens blur + depth gaussian run"); }
   // lens distortion identity

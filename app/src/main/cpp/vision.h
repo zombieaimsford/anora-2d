@@ -242,21 +242,28 @@ inline Buf depthFromImage(const Buf& img, const float* P) {
 }
 
 // =================================================================== blurs
-inline void diskSamples(int N, int blades, float rot, std::vector<float>& sx, std::vector<float>& sy) {
-  sx.resize(N); sy.resize(N);
+// kind: 0 lens (iris, optional blades), 1 flat disc, 2 square (box kernel), 3 gaussian-weighted disc, 4 ring (mirror lens / donut bokeh)
+inline void diskSamples(int N, int blades, float rot, int kind, std::vector<float>& sx, std::vector<float>& sy, std::vector<float>& sw) {
+  sx.resize(N); sy.resize(N); sw.assign(N, 1.f);
   const float PI = 3.14159265f;
   for (int i = 0; i < N; i++) {
-    float r = std::sqrt((i + 0.5f) / N), th = i * 2.39996323f;
-    if (blades >= 3) {
+    if (kind == 2) {
+      float u = std::fmod(0.5f + i * 0.7548776662f, 1.f), v = std::fmod(0.5f + i * 0.5698402910f, 1.f);
+      sx[i] = 2 * u - 1; sy[i] = 2 * v - 1; continue;
+    }
+    float f = (i + 0.5f) / N;
+    float r = kind == 4 ? std::sqrt(0.55f + 0.45f * f) : std::sqrt(f), th = i * 2.39996323f;
+    if (blades >= 3 && kind != 3) {
       float seg = 2 * PI / blades, t = std::fmod(th - rot, seg);
       if (t < 0) t += seg;
       r *= std::cos(PI / blades) / std::cos(t - PI / blades);
     }
+    if (kind == 3) sw[i] = std::exp(-2.5f * r * r);
     sx[i] = r * std::cos(th); sy[i] = r * std::sin(th);
   }
 }
 // Depth-of-field lens blur, gather formulation with occlusion-aware weights (in-focus pixels never bleed).
-// P: [0]focus [1]dof [2]falloff [3]maxRadiusPx [4]blades [5]rotation [6]highlightGain [7]samples
+// P: [0]focus [1]dof [2]falloff [3]maxRadiusPx [4]blades [5]rotation [6]highlightGain [7]samples [8]kind (see diskSamples)
 inline Buf lensBlur(const Buf& src, const Buf& depth, const float* P) {
   int w = src.w, h = src.h;
   std::vector<float> coc(src.n());
@@ -264,11 +271,12 @@ inline Buf lensBlur(const Buf& src, const Buf& depth, const float* P) {
     coc[i] = P[3] * clamp01((std::fabs(depth.d[i] - P[0]) - P[1]) / std::max(P[2], 1e-3f));
   Buf out = src;
   int N = std::max(8, (int)P[7]);
-  std::vector<float> sx, sy;
-  diskSamples(N, (int)P[4], P[5], sx, sy);
+  std::vector<float> sx, sy, sw;
+  int kind = (int)P[8];
+  diskSamples(N, (int)P[4], P[5], kind, sx, sy, sw);
   std::vector<float> sd(N);
   for (int i = 0; i < N; i++) sd[i] = std::hypot(sx[i], sy[i]);
-  float hl = P[6];
+  float hl = kind == 0 ? P[6] : 0.f;
   parallel_for(h, [&](int y0, int y1) {
     for (int y = y0; y < y1; y++)
       for (int x = 0; x < w; x++) {
@@ -283,6 +291,7 @@ inline Buf lensBlur(const Buf& src, const Buf& depth, const float* P) {
           float rq = coc[(size_t)qy * w + qx];
           float wt = clamp01(rq - sd[s] * rp + 1.f);
           if (wt <= 0) continue;
+          wt *= sw[s];
           const float* q = src.px(qx, qy);
           if (hl > 0) { float lq = (q[0] + q[1] + q[2]) * 0.333f; if (lq > 0.8f) wt *= 1.f + hl * (lq - 0.8f); }
           for (int k = 0; k < 4; k++) acc[k] += q[k] * wt;
@@ -294,6 +303,17 @@ inline Buf lensBlur(const Buf& src, const Buf& depth, const float* P) {
       }
   });
   return out;
+}
+// Constant-radius blur with a selectable kernel, for the plain Blur effect.
+// k: 2 disc, 3 hexagon, 4 lens bokeh (highlight bloom), 5 ring, 6 square
+inline void uniformBokeh(Buf& b, float r, int k) {
+  if (r < 0.6f) return;
+  Buf d(b.w, b.h, 1);
+  for (size_t i = 0; i < d.d.size(); i++) d.d[i] = 1.f;
+  int kind = k == 4 ? 0 : k == 5 ? 4 : k == 6 ? 2 : 1;
+  float P[9] = {0.f, 0.f, 0.001f, r, k == 3 ? 6.f : 0.f, 0.f, k == 4 ? 1.5f : 0.f, 48.f, (float)kind};
+  Buf o = lensBlur(b, d, P);
+  b.d.swap(o.d);
 }
 // Variable gaussian driven by depth, built from a streaming blur stack (O(1) per pixel per level).
 // P: [0]focus [1]dof [2]falloff [3]maxSigma

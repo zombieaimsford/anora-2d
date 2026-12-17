@@ -278,10 +278,10 @@ class Compositor(val ctx: Context, val p: Project) {
                         if (ph != 0L) Native.nFree(ph)
                     } else Native.nEffect(work, 1, f, if (l.roto) matte else 0L)
                 }
-                "gauss" -> Native.nEffect(work, 2, floatArrayOf(e.p("sigma", t) * bs), 0L)
+                "gauss" -> Native.nEffect(work, 2, floatArrayOf(e.p("sigma", t) * bs, e.p("kind", t).roundToInt().toFloat()), 0L)
                 "lens" -> {
                     val d = depthFor(l, e, work, frame, scale, bw, bh)
-                    Native.nEffect(work, 3, floatArrayOf(e.p("focus", t), e.p("dof", t), e.p("fall", t), e.p("maxr", t) * bs, e.p("blades", t).roundToInt().toFloat(), e.p("rot", t), e.p("hl", t), e.p("samples", t)), d)
+                    Native.nEffect(work, 3, floatArrayOf(e.p("focus", t), e.p("dof", t), e.p("fall", t), e.p("maxr", t) * bs, e.p("blades", t).roundToInt().toFloat(), e.p("rot", t), e.p("hl", t), e.p("samples", t), e.p("kind", t).roundToInt().toFloat()), d)
                     Native.nFree(d)
                 }
                 "dgauss" -> {
