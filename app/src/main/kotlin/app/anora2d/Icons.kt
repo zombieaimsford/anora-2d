@@ -20,7 +20,7 @@ import androidx.compose.ui.unit.dp
 /** Small built-in line-icon set drawn on a 24x24 grid, so the UI needs no icon font or image assets. */
 enum class Ic {
     Play, Pause, Prev, Next, First, Last, Undo, Redo, Plus, Minus, Close, Search, Folder, Layers, Move, Fx, Mask, Track, Roto, Palette,
-    Depth, Scope, Gear, Export, Back, Eye, EyeOff, Cut, Key, Text, Shape, Image, Video, Trash, Copy, Fit, Edit, Up, Down, File, Left, Right, Check, Sliders
+    Depth, Scope, Gear, Export, Back, Eye, EyeOff, Cut, Key, Text, Shape, Image, Video, Trash, Copy, Fit, Edit, Up, Down, File, Left, Right, Check, Sliders, Home, Save, ZoomIn, Wand, Cursor, Pipette
 }
 
 @Composable
@@ -87,5 +87,11 @@ private fun DrawScope.drawIc(ic: Ic, c: Color) {
         Ic.Edit -> { poly(true, false, 5f, 19f, 6f, 15f, 16f, 5f, 19f, 8f, 9f, 18f) }
         Ic.File -> { poly(true, false, 6f, 3f, 14f, 3f, 19f, 8f, 19f, 21f, 6f, 21f); poly(false, false, 14f, 3f, 14f, 8f, 19f, 8f) }
         Ic.Check -> poly(false, false, 5f, 12.5f, 10f, 17.5f, 19f, 7f)
+        Ic.Home -> { poly(true, false, 4f, 10.5f, 12f, 4f, 20f, 10.5f, 20f, 20f, 4f, 20f); poly(false, false, 9.5f, 14.5f, 12f, 16.5f, 14.5f, 14.5f) }
+        Ic.Save -> { rect(4f, 4f, 16f, 16f, 3f); poly(false, false, 8f, 4f, 8f, 9f, 15f, 9f, 15f, 4f); rect(8f, 13.5f, 8f, 6.5f, 1f) }
+        Ic.ZoomIn -> { circ(10.5f, 10.5f, 6f); ln(15f, 15f, 20f, 20f); ln(10.5f, 8f, 10.5f, 13f); ln(8f, 10.5f, 13f, 10.5f) }
+        Ic.Wand -> { ln(4f, 20f, 14f, 10f); ln(16f, 3.5f, 16f, 8.5f); ln(13.5f, 6f, 18.5f, 6f); ln(19.5f, 11f, 19.5f, 15f); ln(17.5f, 13f, 21.5f, 13f) }
+        Ic.Pipette -> { poly(true, false, 14f, 4f, 20f, 10f, 17.5f, 12.5f, 11.5f, 6.5f); ln(12f, 8.5f, 5f, 15.5f); poly(false, false, 5f, 15.5f, 4f, 20f, 8.5f, 19f); ln(8.5f, 19f, 15.5f, 12f) }
+        Ic.Cursor -> poly(true, false, 6f, 3.5f, 18f, 12f, 12f, 13.2f, 9f, 20f)
     }
 }

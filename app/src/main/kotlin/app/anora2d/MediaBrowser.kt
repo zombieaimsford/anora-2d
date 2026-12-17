@@ -94,7 +94,7 @@ private fun Thumb(item: MediaItem) {
  * Tap items to select them, then import.
  */
 @Composable
-fun MediaPanel(ws: Workspace, onBrowse: () -> Unit) {
+fun MediaPanel(ws: Workspace, onBrowse: () -> Unit, onImported: () -> Unit = {}) {
     val ctx = LocalContext.current; val pal = LocalPal.current
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableIntStateOf(0) }   // 0 all, 1 video, 2 image, 3 project
@@ -117,10 +117,10 @@ fun MediaPanel(ws: Workspace, onBrowse: () -> Unit) {
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             listOf("All", "Video", "Image", "Project").forEachIndexed { i, n -> Chip(n, filter == i) { filter = i } }
             Spacer(Modifier.weight(1f))
-            IconBtn(Ic.Folder, onBrowse, size = 28, iconSize = 16)
+            Btn("All files…", { onBrowse(); onImported() })
         }
         if (picked.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Btn("Import ${picked.size}", { ws.importUris(picked.toList()); picked.clear() }, primary = true)
+            Btn("Import ${picked.size}", { ws.importUris(picked.toList()); picked.clear(); onImported() }, primary = true)
             Btn("Clear", { picked.clear() })
             Dim("Several images of one type become a sequence.")
         }
@@ -148,7 +148,7 @@ fun MediaPanel(ws: Workspace, onBrowse: () -> Unit) {
                 if (projFiles.isNotEmpty()) item { Dim("In this project / exports", Modifier.padding(top = 6.dp)) }
                 items(projFiles, key = { "p" + it.path }) { f ->
                     val k = Media.kind(f)
-                    Row(Modifier.fillMaxWidth().pressable({ if (k >= 0) ws.importUris(listOf(Uri.fromFile(f))) else ws.toast("${f.name}: not a video or picture") }).padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.fillMaxWidth().pressable({ if (k >= 0) { ws.importUris(listOf(Uri.fromFile(f))); onImported() } else ws.toast("${f.name}: not a video or picture") }).padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.size(46.dp).background(pal.bg, RoundedCornerShape(7.dp)), contentAlignment = Alignment.Center) { Ico(if (k == LT.VIDEO) Ic.Video else if (k == LT.IMAGE) Ic.Image else Ic.File, pal.dim, 20.dp) }
                         Spacer(Modifier.width(9.dp))
                         Column(Modifier.weight(1f)) { Text(f.name, color = pal.text, fontSize = 12.sp, maxLines = 1); Dim(sizeText(f.length()) + " · " + DateFormat.getDateInstance(DateFormat.SHORT).format(Date(f.lastModified()))) }

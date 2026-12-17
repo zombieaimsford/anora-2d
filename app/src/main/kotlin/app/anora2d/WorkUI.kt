@@ -23,6 +23,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -35,31 +36,38 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.*
 
-class DockTab(val id: String, val label: String, val ic: Ic)
-val EDIT_TABS = listOf(DockTab("media", "Media", Ic.Folder), DockTab("edit", "Edit", Ic.Cut), DockTab("xform", "Properties", Ic.Move), DockTab("fx", "Effects", Ic.Fx), DockTab("colour", "Colour", Ic.Palette))
-val COMP_TABS = listOf(DockTab("media", "Media", Ic.Folder), DockTab("layers", "Layers", Ic.Layers), DockTab("xform", "Properties", Ic.Move), DockTab("fx", "Effects", Ic.Fx),
-    DockTab("masks", "Masks", Ic.Mask), DockTab("track", "Track", Ic.Track), DockTab("roto", "Roto", Ic.Roto), DockTab("colour", "Colour", Ic.Palette), DockTab("depth", "Depth", Ic.Depth), DockTab("scopes", "Scopes", Ic.Scope))
-
 @Composable
 fun WorkScreen(ws: Workspace, onClose: () -> Unit) {
     val pal = LocalPal.current
-    val landscape = LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+    val land = LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
     var showExport by remember { mutableStateOf(false) }
     var showFormat by remember { mutableStateOf(false) }
-    var showFiles by remember { mutableStateOf(false) }
+    var showImport by remember { mutableStateOf(false) }
     var showView by remember { mutableStateOf(false) }
-    var tabId by remember { mutableStateOf("media") }
-    val tabs = if (ws.mode == 0) EDIT_TABS else COMP_TABS
-    if (tabs.none { it.id == tabId }) tabId = tabs.first().id
+    var prop by remember { mutableStateOf("xform") }
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { ws.importUris(it) }
     val browse = { importer.launch(arrayOf("*/*")) }
+    LaunchedEffect(ws.selected) { if (ws.selected.isEmpty() && prop != "scopes") prop = "project" }
 
     Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 4.dp)) {
-            TopBar(ws, onClose, onExport = { showExport = true }, onView = { showView = true })
-            Crossfade(targetState = landscape, animationSpec = tween(if (Prefs.animations) 260 else 0), modifier = Modifier.weight(1f).fillMaxWidth(), label = "orient") { ls ->
-                if (ls) LandscapeLayout(ws, tabs, tabId, { tabId = it }, browse, { showFormat = true })
-                else PortraitLayout(ws, tabs, tabId, { tabId = it }, browse, { showFormat = true })
+        Column(Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 3.dp)) {
+            TopBar(ws, onClose, onImport = { showImport = true }, onExport = { showExport = true }, onView = { showView = true })
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val cw = constraints.maxWidth.toFloat(); val ch = constraints.maxHeight.toFloat()
+                FloatPanel("view", land, cw, ch) { Viewer(ws, Modifier.fillMaxSize()) }
+                FloatPanel("time", land, cw, ch) { Column(Modifier.fillMaxSize()) { Transport(ws); Timeline(ws, Modifier.weight(1f).fillMaxWidth()) } }
+                FloatPanel("left", land, cw, ch) { LeftPanel(ws, prop) { prop = it } }
+                FloatPanel("right", land, cw, ch) {
+                    Column(Modifier.fillMaxSize()) {
+                        val ttl = when (prop) { "xform" -> "Transform"; "fx" -> "Effects"; "masks" -> "Masks"; "colour" -> "Colour"; "track" -> "Track"; "roto" -> "Roto / Matte"; "depth" -> "Depth"; "timing" -> "Timing"; "scopes" -> "Scopes"; else -> "Project" }
+                        Text(ttl + (ws.layer?.let { " · " + it.name } ?: ""), color = pal.text, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
+                        Box(Modifier.weight(1f)) { RightContent(ws, prop) { showFormat = true } }
+                    }
+                }
+                PopupHost(ws, cw, ch)
+                Glass(Modifier.align(Alignment.BottomEnd).padding(10.dp), corner = 12) {
+                    Row(Modifier.padding(2.dp)) { IconBtn(Ic.Undo, { ws.undo() }, enabled = ws.canUndo); IconBtn(Ic.Redo, { ws.redo() }, enabled = ws.canRedo) }
+                }
             }
         }
         ws.busy?.let { b ->
@@ -84,71 +92,33 @@ fun WorkScreen(ws: Workspace, onClose: () -> Unit) {
     if (showExport) ExportDialog(ws, onDismiss = { showExport = false }, onFormat = { showExport = false; showFormat = true })
     if (showFormat) FormatDialog(ws) { showFormat = false }
     if (showView) ViewDialog { showView = false }
-    if (showFiles) Dialog0(onDismiss = { showFiles = false }) { FilesScreen(onBack = { showFiles = false }, onPick = { ws.importUris(listOf(android.net.Uri.fromFile(it))); showFiles = false }) }
+    if (showImport) ImportModal(ws, browse) { showImport = false }
 }
 
-/** Centre column: viewer, transport, timeline with a draggable divider; inspector dock on the right with its own divider. */
 @Composable
-fun LandscapeLayout(ws: Workspace, tabs: List<DockTab>, tabId: String, onTab: (String) -> Unit, onBrowse: () -> Unit, onFormat: () -> Unit) {
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val totalW = constraints.maxWidth.toFloat(); val totalH = constraints.maxHeight.toFloat()
-        val dn = LocalDensity.current
-        Row(Modifier.fillMaxSize()) {
-            Column(Modifier.weight(1f).fillMaxHeight()) {
-                Viewer(ws, Modifier.weight(1f).fillMaxWidth())
-                Transport(ws)
-                Splitter(false, { d -> Prefs.tlFrac = (Prefs.tlFrac - d / totalH).coerceIn(0.14f, 0.6f) }, { Prefs.save() })
-                Timeline(ws, Modifier.height(with(dn) { (totalH * Prefs.tlFrac).toDp() }).fillMaxWidth())
-            }
-            Splitter(true, { d -> Prefs.dockFrac = (Prefs.dockFrac - d / totalW).coerceIn(0.24f, 0.62f) }, { Prefs.save() })
-            Row(Modifier.width(with(dn) { (totalW * Prefs.dockFrac).toDp() }).fillMaxHeight()) {
-                Glass(Modifier.weight(1f).fillMaxHeight(), corner = 12) { DockContent(ws, tabId, onBrowse, onFormat) }
-                Spacer(Modifier.width(4.dp))
-                Column(Modifier.fillMaxHeight().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    tabs.forEach { t -> RailTab(t, tabId == t.id) { onTab(t.id) } }
+fun TopBar(ws: Workspace, onClose: () -> Unit, onImport: () -> Unit, onExport: () -> Unit, onView: () -> Unit) {
+    val pal = LocalPal.current; val r = ws.rev
+    Row(Modifier.fillMaxWidth().padding(bottom = 3.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        IconBtn(Ic.Home, onClose)
+        Row(Modifier.background(Brush.horizontalGradient(listOf(pal.accent, pal.accent2)), RoundedCornerShape(16.dp)).pressable(onImport).padding(horizontal = 9.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+            Ico(Ic.Plus, pal.bg, 14.dp); Spacer(Modifier.width(4.dp)); Text("Import", color = pal.bg, fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        }
+        Row(Modifier.background(pal.surface, RoundedCornerShape(9.dp)).padding(2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            listOf("Edit", "Composite").forEachIndexed { i, n ->
+                Box(Modifier.background(if (ws.mode == i) pal.accent else Color.Transparent, RoundedCornerShape(7.dp)).pressable({ ws.mode = i; ws.project.mode = i; ws.requestRender() }).padding(horizontal = 8.dp, vertical = 4.dp)) {
+                    Text(n, color = if (ws.mode == i) pal.bg else pal.text, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                 }
             }
         }
-    }
-}
-
-@Composable
-fun PortraitLayout(ws: Workspace, tabs: List<DockTab>, tabId: String, onTab: (String) -> Unit, onBrowse: () -> Unit, onFormat: () -> Unit) {
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val totalH = constraints.maxHeight.toFloat()
-        val d = LocalDensity.current
-        Column(Modifier.fillMaxSize()) {
-            Viewer(ws, Modifier.weight(1f).fillMaxWidth().heightIn(min = 120.dp))
-            Transport(ws)
-            Splitter(false, { dy -> Prefs.tlFrac = (Prefs.tlFrac - dy / totalH).coerceIn(0.12f, 0.4f) }, { Prefs.save() })
-            Timeline(ws, Modifier.height(with(d) { (totalH * Prefs.tlFrac).toDp() }).fillMaxWidth())
-            Splitter(false, { dy -> Prefs.dockFracP = (Prefs.dockFracP - dy / totalH).coerceIn(0.2f, 0.62f) }, { Prefs.save() })
-            Column(Modifier.height(with(d) { (totalH * Prefs.dockFracP).toDp() }).fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 4.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                    tabs.forEach { t -> BarTab(t, tabId == t.id) { onTab(t.id) } }
-                }
-                Glass(Modifier.weight(1f).fillMaxWidth(), corner = 12) { DockContent(ws, tabId, onBrowse, onFormat) }
-            }
+        Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
+            Text(ws.project.name, color = pal.text, fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1)
+            Dim("${ws.project.w}×${ws.project.h} · ${ws.project.fps.roundToInt()}fps · ${ws.renderMs.roundToInt()} ms")
         }
-    }
-}
-
-@Composable
-fun RailTab(t: DockTab, sel: Boolean, onClick: () -> Unit) {
-    val p = LocalPal.current
-    Column(Modifier.width(46.dp).background(if (sel) p.accent.copy(alpha = 0.18f) else Color.Transparent, RoundedCornerShape(9.dp)).pressable(onClick).padding(vertical = 6.dp),
-        horizontalAlignment = Alignment.CenterHorizontally) {
-        Ico(t.ic, if (sel) p.accent else p.dim, 18.dp)
-        Text(t.label, color = if (sel) p.accent else p.dim, fontSize = 8.5.sp, maxLines = 1)
-    }
-}
-
-@Composable
-fun BarTab(t: DockTab, sel: Boolean, onClick: () -> Unit) {
-    val p = LocalPal.current
-    Row(Modifier.background(if (sel) p.accent.copy(alpha = 0.2f) else p.surface, RoundedCornerShape(9.dp)).pressable(onClick).padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Ico(t.ic, if (sel) p.accent else p.dim, 15.dp); Spacer(Modifier.width(5.dp))
-        Text(t.label, color = if (sel) p.accent else p.text, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        IconBtn(Ic.Sliders, onView)
+        Row(Modifier.background(pal.surfaceHi, RoundedCornerShape(8.dp)).pressable(onExport).padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            Ico(Ic.Export, pal.text, 14.dp); Spacer(Modifier.width(4.dp)); Text("Export", color = pal.text, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        }
+        IconBtn(Ic.Save, { ws.saveNow(); ws.toast("Saved") }, primary = true)
     }
 }
 
@@ -160,38 +130,17 @@ fun Dialog0(onDismiss: () -> Unit, content: @Composable () -> Unit) {
 }
 
 @Composable
-fun TopBar(ws: Workspace, onClose: () -> Unit, onExport: () -> Unit, onView: () -> Unit) {
-    val pal = LocalPal.current; val r = ws.rev
-    Row(Modifier.fillMaxWidth().padding(bottom = 4.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-        IconBtn(Ic.Back, onClose)
-        Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
-            Text(ws.project.name, color = pal.text, fontWeight = FontWeight.Bold, fontSize = 13.sp, maxLines = 1)
-            Text("${ws.project.w}×${ws.project.h} · ${ws.project.fps.roundToInt()}fps · ${ws.renderMs.roundToInt()} ms", color = pal.dim, fontSize = 9.5.sp, maxLines = 1)
-        }
-        Row(Modifier.background(pal.surface, RoundedCornerShape(9.dp)).padding(2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            listOf("Edit", "Composite").forEachIndexed { i, n ->
-                Box(Modifier.background(if (ws.mode == i) pal.accent else Color.Transparent, RoundedCornerShape(7.dp)).pressable({ ws.mode = i; ws.project.mode = i; ws.requestRender() }).padding(horizontal = 9.dp, vertical = 5.dp)) {
-                    Text(n, color = if (ws.mode == i) pal.bg else pal.text, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                }
-            }
-        }
-        IconBtn(Ic.Undo, { ws.undo() }, enabled = ws.canUndo); IconBtn(Ic.Redo, { ws.redo() }, enabled = ws.canRedo)
-        IconBtn(Ic.Sliders, onView)
-        Row(Modifier.background(pal.accent, RoundedCornerShape(8.dp)).pressable(onExport).padding(horizontal = 9.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-            Ico(Ic.Export, pal.bg, 15.dp); Spacer(Modifier.width(4.dp)); Text("Export", color = pal.bg, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-        }
-    }
-}
-
-@Composable
 fun ViewDialog(onDismiss: () -> Unit) {
     val pal = LocalPal.current
-    AlertDialog(onDismissRequest = onDismiss, containerColor = pal.surface, title = { Title("View") },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            LSlider("Interface size", Prefs.uiScale, 0.6f, 1.3f, { Prefs.uiScale = (it * 20).roundToInt() / 20f }, { Prefs.save() })
-            Dim("Make buttons, sliders and panels smaller or larger. Drag the thin bars between the viewer, timeline and panels to resize them.")
+    AlertDialog(onDismissRequest = onDismiss, containerColor = pal.surface, title = { Title("Interface size") },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            LSlider("Everything (overall scale)", Prefs.uiScale, 0.3f, 1.4f, { Prefs.uiScale = (it * 20).roundToInt() / 20f }, { Prefs.save() }, 0.05f)
+            LSlider("Buttons and icons", Prefs.btnScale, 0.4f, 1.6f, { Prefs.btnScale = (it * 20).roundToInt() / 20f }, { Prefs.save() }, 0.05f)
+            LSlider("Text", Prefs.fontScale, 0.4f, 1.6f, { Prefs.fontScale = (it * 20).roundToInt() / 20f }, { Prefs.save() }, 0.05f)
+            LSlider("Hint text", Prefs.hintScale, 0.4f, 1.4f, { Prefs.hintScale = (it * 20).roundToInt() / 20f }, { Prefs.save() }, 0.05f)
+            Dim("Drag any side or corner of a panel to resize it.")
             Btn("Reset panel sizes", { Prefs.resetLayout() })
-            Btn("Reset interface size", { Prefs.uiScale = 0.9f; Prefs.save() })
+            Btn("Reset interface size", { Prefs.uiScale = 0.9f; Prefs.btnScale = 1f; Prefs.fontScale = 1f; Prefs.hintScale = 1f; Prefs.save() })
         } },
         confirmButton = { Btn("Done", { Prefs.save(); onDismiss() }, primary = true) })
 }
@@ -201,10 +150,12 @@ fun ViewDialog(onDismiss: () -> Unit) {
 fun Viewer(ws: Workspace, modifier: Modifier) {
     val pal = LocalPal.current; val r = ws.rev; val p = ws.project
     val ar = p.w.toFloat() / p.h
+    var lensOn by remember { mutableStateOf(false) }; var lx by remember { mutableFloatStateOf(0f) }; var ly by remember { mutableFloatStateOf(0f) }; var lensZ by remember { mutableIntStateOf(4) }
     BoxWithConstraints(modifier.padding(vertical = 2.dp), contentAlignment = Alignment.Center) {
         val w = minOf(maxWidth, maxHeight * ar); val h = w / ar
         var size by remember { mutableStateOf(IntSize(1, 1)) }
         val brush = 22f
+        Glass(Modifier.zIndex(1f).align(Alignment.BottomEnd).padding(6.dp), corner = 10) { IconBtn(Ic.ZoomIn, { lensOn = !lensOn; if (lensOn) { lx = size.width / 2f; ly = size.height / 2f } }, active = lensOn, size = 26, iconSize = 15) }
         Box(Modifier.size(w, h).clip(RoundedCornerShape(8.dp)).border(1.dp, Color.White.copy(alpha = 0.07f), RoundedCornerShape(8.dp)).onSizeChanged { size = it }
             .pointerInput(ws.tool, ws.mode) {
                 val sw = size.width.toFloat(); val sh = size.height.toFloat()
@@ -223,7 +174,7 @@ fun Viewer(ws: Workspace, modifier: Modifier) {
                     2 -> detectTapGestures { o -> ws.pendingPts.add(o.x / size.width * p.w); ws.pendingPts.add(o.y / size.height * p.h) }
                     5 -> detectTapGestures { o -> ws.pickScreen(o.x, o.y, sw, sh) }
                     6 -> detectTapGestures { o -> ws.removeObjectAt(o.x, o.y, sw, sh) }
-                    else -> detectDragGestures(onDragStart = { o -> ws.addStroke(ws.tool == 3, o.x, o.y, sw, sh, brush) }) { ch, _ -> ws.addStroke(ws.tool == 3, ch.position.x, ch.position.y, sw, sh, brush) }
+                    else -> detectDragGestures(onDragEnd = { if (ws.autoMatte) ws.rotoApply() }, onDragStart = { o -> ws.addStroke(ws.tool == 3, o.x, o.y, sw, sh, brush) }) { ch, _ -> ws.addStroke(ws.tool == 3, ch.position.x, ch.position.y, sw, sh, brush) }
                 }
             }) {
             Canvas(Modifier.fillMaxSize()) {
@@ -255,6 +206,22 @@ fun Viewer(ws: Workspace, modifier: Modifier) {
                     drawCircle(if (ws.strokeDisp[i + 3] > 0.5f) Color(0x6600FF55) else Color(0x66FF3344), ws.strokeDisp[i + 2] * sx, Offset(ws.strokeDisp[i] * sx, ws.strokeDisp[i + 1] * sy)); i += 4 }
                 for (tr in p.tracks) { val pts = tr.frames[fr] ?: continue; var k = 0
                     while (k + 1 < pts.size) { drawCircle(Color(0xFFFF9800), 5.dp.toPx(), Offset(pts[k] * sx, pts[k + 1] * sy), style = Stroke(2.dp.toPx())); k += 2 } }
+            }
+            if (lensOn) {
+                val boxSz = size; val ld = 120.dp; val ldPx = with(LocalDensity.current) { ld.toPx() }
+                Box(Modifier.offset { androidx.compose.ui.unit.IntOffset((lx - ldPx / 2).roundToInt(), (ly - ldPx / 2).roundToInt()) }.size(ld).clip(androidx.compose.foundation.shape.CircleShape)
+                    .border(2.dp, pal.accent, androidx.compose.foundation.shape.CircleShape).background(Color.Black)
+                    .pointerInput(boxSz) { detectDragGestures { c, d -> c.consume(); lx = (lx + d.x).coerceIn(0f, boxSz.width.toFloat()); ly = (ly + d.y).coerceIn(0f, boxSz.height.toFloat()) } }) {
+                    Canvas(Modifier.fillMaxSize()) {
+                        val rv = ws.rev; val pv = ws.preview ?: return@Canvas
+                        val sc = pv.width / boxSz.width.toFloat(); val rw = (ldPx / lensZ * sc).roundToInt().coerceIn(2, min(pv.width, pv.height))
+                        val sx = (lx * sc - rw / 2f).roundToInt().coerceIn(0, pv.width - rw); val sy = (ly * sc - rw / 2f).roundToInt().coerceIn(0, pv.height - rw)
+                        drawImage(pv, srcOffset = androidx.compose.ui.unit.IntOffset(sx, sy), srcSize = IntSize(rw, rw), dstSize = IntSize(this.size.width.roundToInt(), this.size.height.roundToInt()), filterQuality = FilterQuality.None)
+                        val c = this.size.width / 2f; drawLine(Color.White.copy(alpha = 0.5f), Offset(c - 8.dp.toPx(), c), Offset(c + 8.dp.toPx(), c), 1f); drawLine(Color.White.copy(alpha = 0.5f), Offset(c, c - 8.dp.toPx()), Offset(c, c + 8.dp.toPx()), 1f)
+                    }
+                    Text("×$lensZ", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp).background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                        .pressable({ lensZ = when (lensZ) { 2 -> 4; 4 -> 8; 8 -> 16; else -> 2 } }).padding(horizontal = 7.dp, vertical = 2.dp))
+                }
             }
             if (ws.tool != 0) Box(Modifier.align(Alignment.TopCenter).padding(6.dp)) {
                 Glass(corner = 12, glow = true) { Text(when (ws.tool) { 1 -> "Tap to add mask points"; 2 -> "Tap to place track points"; 3 -> "Paint over the subject"; 5 -> "Tap the green / blue screen to sample its colour"; 6 -> "Tap an object to key it out"; else -> "Paint over the background" },

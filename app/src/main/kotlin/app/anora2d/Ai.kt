@@ -22,6 +22,18 @@ object Ai {
         return try { ctx.assets.open(ASSET).use { i -> f.outputStream().use { i.copyTo(it) } }; true } catch (e: Exception) { f.delete(); false }
     }
 
+    const val URL = "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx"
+    /** One-time download of the matting model; after this the app works fully offline. */
+    fun download(ctx: Context, onProgress: (Float) -> Unit) {
+        val tmp = File(modelFile(ctx).path + ".part")
+        val c = java.net.URL(URL).openConnection() as java.net.HttpURLConnection
+        c.connectTimeout = 15000; c.readTimeout = 30000; c.instanceFollowRedirects = true
+        c.inputStream.use { i -> tmp.outputStream().use { o -> val total = c.contentLengthLong.coerceAtLeast(1); var n = 0L; val b = ByteArray(65536)
+            while (true) { val r = i.read(b); if (r < 0) break; o.write(b, 0, r); n += r; onProgress((n.toFloat() / total).coerceIn(0f, 1f)) } } }
+        if (tmp.length() < 1000) { tmp.delete(); throw IllegalStateException("download incomplete") }
+        modelFile(ctx).delete(); tmp.renameTo(modelFile(ctx))
+    }
+
     class Matter(ctx: Context) : AutoCloseable {
         private val env = OrtEnvironment.getEnvironment()
         private val sess: OrtSession

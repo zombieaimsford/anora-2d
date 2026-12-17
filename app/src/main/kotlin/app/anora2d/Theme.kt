@@ -11,6 +11,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -51,6 +55,8 @@ object Prefs {
     private lateinit var sp: SharedPreferences
     var theme by mutableIntStateOf(0)
     var fontScale by mutableFloatStateOf(1f)
+    var btnScale by mutableFloatStateOf(1f)    // buttons and icons only
+    var hintScale by mutableFloatStateOf(1f)   // smallest hint text
     var uiScale by mutableFloatStateOf(0.9f)   // overall size of buttons, sliders and panels
     var dockFrac by mutableFloatStateOf(0.36f) // landscape: width share of the inspector dock
     var dockFracP by mutableFloatStateOf(0.40f) // portrait: height share of the inspector dock
@@ -65,22 +71,37 @@ object Prefs {
     var showScopes by mutableStateOf(true)
     var autosave by mutableStateOf(true)
     var exposure by mutableFloatStateOf(0f)    // EXR/HDR preview exposure (stops)
+    val rects = mutableStateMapOf<String, List<Float>>()   // free panel rectangles (fractions of the work area), per orientation
+    private val DEF = mapOf(
+        "L_left" to listOf(0f, 0f, 0.2f, 0.7f), "L_view" to listOf(0.205f, 0f, 0.59f, 0.7f), "L_right" to listOf(0.8f, 0f, 0.2f, 0.7f), "L_time" to listOf(0f, 0.705f, 1f, 0.295f),
+        "P_view" to listOf(0f, 0f, 1f, 0.36f), "P_left" to listOf(0f, 0.365f, 0.4f, 0.33f), "P_right" to listOf(0.405f, 0.365f, 0.595f, 0.33f), "P_time" to listOf(0f, 0.7f, 1f, 0.3f))
+    fun rect(id: String, land: Boolean): List<Float> { val k = (if (land) "L_" else "P_") + id; return rects[k] ?: DEF[k] ?: listOf(0f, 0f, 0.5f, 0.5f) }
+    fun resize(id: String, land: Boolean, l: Boolean, t: Boolean, r: Boolean, b: Boolean, dx: Float, dy: Float) {
+        val c = rect(id, land); var x = c[0]; var y = c[1]; var w = c[2]; var h = c[3]; val mn = 0.12f
+        if (l) { val nx = (x + dx).coerceIn(0f, x + w - mn); w += x - nx; x = nx }
+        if (r) w = (w + dx).coerceIn(mn, 1f - x)
+        if (t) { val ny = (y + dy).coerceIn(0f, y + h - mn); h += y - ny; y = ny }
+        if (b) h = (h + dy).coerceIn(mn, 1f - y)
+        rects[(if (land) "L_" else "P_") + id] = listOf(x, y, w, h)
+    }
     var tier = 1                                // measured at start: 0 slow .. 2 fast
 
     fun init(ctx: Context) {
         sp = ctx.getSharedPreferences("anora", Context.MODE_PRIVATE)
         theme = sp.getInt("theme", 0).coerceIn(0, PALETTES.size - 1); fontScale = sp.getFloat("font", 1f); quality = sp.getInt("quality", 0); threads = sp.getInt("threads", 0)
-        uiScale = sp.getFloat("ui", 0.9f); dockFrac = sp.getFloat("dockF", 0.36f); dockFracP = sp.getFloat("dockFP", 0.40f); tlFrac = sp.getFloat("tlF", 0.26f)
+        uiScale = sp.getFloat("ui", 0.9f); btnScale = sp.getFloat("btn", 1f); hintScale = sp.getFloat("hint", 1f); dockFrac = sp.getFloat("dockF", 0.36f); dockFracP = sp.getFloat("dockFP", 0.40f); tlFrac = sp.getFloat("tlF", 0.26f)
         cacheMb = sp.getInt("cache", 256); defCodec = sp.getString("codec", "avc") ?: "avc"; defBitrate = sp.getInt("br", 12); defFps = sp.getInt("fps", 30)
         animations = sp.getBoolean("anim", true); showScopes = sp.getBoolean("scopes", true); autosave = sp.getBoolean("autosave", true); exposure = sp.getFloat("exposure", 0f)
+        rects.clear(); (sp.getString("rects", "") ?: "").split("|").forEach { e -> val kv = e.split("="); if (kv.size == 2) { val v = kv[1].split(",").mapNotNull { it.toFloatOrNull() }; if (v.size == 4) rects[kv[0]] = v } }
     }
     fun save() {
         sp.edit().putInt("theme", theme).putFloat("font", fontScale).putInt("quality", quality).putInt("threads", threads).putInt("cache", cacheMb)
-            .putFloat("ui", uiScale).putFloat("dockF", dockFrac).putFloat("dockFP", dockFracP).putFloat("tlF", tlFrac)
+            .putFloat("ui", uiScale).putFloat("btn", btnScale).putFloat("hint", hintScale).putFloat("dockF", dockFrac).putFloat("dockFP", dockFracP).putFloat("tlF", tlFrac)
             .putString("codec", defCodec).putInt("br", defBitrate).putInt("fps", defFps).putBoolean("anim", animations).putBoolean("scopes", showScopes)
-            .putBoolean("autosave", autosave).putFloat("exposure", exposure).apply()
+            .putBoolean("autosave", autosave).putFloat("exposure", exposure)
+            .putString("rects", rects.entries.joinToString("|") { it.key + "=" + it.value.joinToString(",") }).apply()
     }
-    fun resetLayout() { dockFrac = 0.36f; dockFracP = 0.40f; tlFrac = 0.26f; save() }
+    fun resetLayout() { dockFrac = 0.36f; dockFracP = 0.40f; tlFrac = 0.26f; rects.clear(); save() }
 }
 
 val LocalPal = staticCompositionLocalOf { PALETTES[0] }
@@ -100,7 +121,7 @@ fun AnoraTheme(content: @Composable () -> Unit) {
     val d = LocalDensity.current
     val scheme = darkColorScheme(primary = ac, onPrimary = bg, secondary = a2, background = bg, onBackground = tx, surface = su, onSurface = tx,
         surfaceVariant = sh, onSurfaceVariant = di, outline = di)
-    CompositionLocalProvider(LocalPal provides pal, LocalDensity provides Density(d.density * Prefs.uiScale.coerceIn(0.6f, 1.4f), Prefs.fontScale)) {
+    CompositionLocalProvider(LocalPal provides pal, LocalDensity provides Density(d.density * Prefs.uiScale.coerceIn(0.3f, 1.4f), Prefs.fontScale.coerceIn(0.4f, 1.6f))) {
         MaterialTheme(colorScheme = scheme) { Box(Modifier.fillMaxSize().background(bg)) { content() } }
     }
 }
@@ -127,9 +148,10 @@ fun Glass(modifier: Modifier = Modifier, corner: Int = 14, glow: Boolean = false
 fun Btn(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, primary: Boolean = false, enabled: Boolean = true) {
     val p = LocalPal.current
     val shape = RoundedCornerShape(8.dp)
+    val bs = Prefs.btnScale
     Box(modifier.background(if (primary) p.accent else p.surfaceHi, shape).border(1.dp, Color.White.copy(alpha = if (primary) 0f else 0.07f), shape)
-        .pressable(onClick, enabled).padding(horizontal = 11.dp, vertical = 7.dp), contentAlignment = Alignment.Center) {
-        Text(text, color = if (primary) p.bg else p.text, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, maxLines = 1)
+        .pressable(onClick, enabled).padding(horizontal = (11 * bs).dp, vertical = (7 * bs).dp), contentAlignment = Alignment.Center) {
+        Text(text, color = if (primary) p.bg else p.text, fontWeight = FontWeight.SemiBold, fontSize = (12 * bs).sp, maxLines = 1)
     }
 }
 
@@ -140,20 +162,22 @@ fun IconBtn(ic: Ic, onClick: () -> Unit, modifier: Modifier = Modifier, enabled:
     val shape = RoundedCornerShape(8.dp)
     val bg = if (primary) p.accent else if (active) p.accent.copy(alpha = 0.22f) else Color.Transparent
     val tint = if (primary) p.bg else if (active) p.accent else p.text
-    Box(modifier.size(size.dp).background(bg, shape).pressable(onClick, enabled), contentAlignment = Alignment.Center) { Ico(ic, tint, iconSize.dp) }
+    val bs = Prefs.btnScale
+    Box(modifier.size((size * bs).dp).background(bg, shape).pressable(onClick, enabled), contentAlignment = Alignment.Center) { Ico(ic, tint, (iconSize * bs).dp) }
 }
 
 @Composable
 fun Chip(text: String, selected: Boolean, onClick: () -> Unit) {
     val p = LocalPal.current
     val bg by animateColorAsState(if (selected) p.accent else p.surfaceHi, tween(180), label = "chip")
-    Box(Modifier.background(bg, RoundedCornerShape(7.dp)).pressable(onClick).padding(horizontal = 10.dp, vertical = 5.dp)) {
-        Text(text, color = if (selected) p.bg else p.text, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+    val bs = Prefs.btnScale
+    Box(Modifier.background(bg, RoundedCornerShape(7.dp)).pressable(onClick).padding(horizontal = (10 * bs).dp, vertical = (5 * bs).dp)) {
+        Text(text, color = if (selected) p.bg else p.text, fontSize = (11.5 * bs).sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
 
 @Composable
-fun Dim(text: String, modifier: Modifier = Modifier) = Text(text, color = LocalPal.current.dim, fontSize = 11.sp, lineHeight = 15.sp, modifier = modifier)
+fun Dim(text: String, modifier: Modifier = Modifier) = Text(text, color = LocalPal.current.dim, fontSize = (8.5f * Prefs.hintScale).sp, lineHeight = (11f * Prefs.hintScale).sp, modifier = modifier)
 
 @Composable
 fun Title(text: String, modifier: Modifier = Modifier) = Text(text, color = LocalPal.current.text, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = modifier)
@@ -183,17 +207,66 @@ fun SlimSlider(value: Float, min: Float, max: Float, onChange: (Float) -> Unit, 
     }
 }
 
+/** Nice step for a range: about 1/100 of it, rounded to 1, 2 or 5 x 10^n. */
+private fun niceStep(range: Float): Float {
+    val raw = (range / 100f).coerceAtLeast(1e-6f); val e = Math.pow(10.0, Math.floor(Math.log10(raw.toDouble()))).toFloat(); val m = raw / e
+    return (if (m < 1.5f) 1f else if (m < 3.5f) 2f else if (m < 7.5f) 5f else 10f) * e
+}
+private fun fmtNum(v: Float, step: Float): String {
+    val d = if (step >= 1f && step % 1f == 0f) 0 else Math.ceil(-Math.log10(step.toDouble())).toInt().coerceIn(2, 4)
+    return if (d == 0) Math.round(v).toString() else "%.${d}f".format(v)
+}
+
+/** Press-and-hold stepper button: one step on tap, then repeats and speeds up while held. */
+@Composable
+private fun StepBtn(ic: Ic, dir: Int, cur: () -> Float, min: Float, max: Float, st: Float, onChange: (Float) -> Unit, onDone: () -> Unit) {
+    val p = LocalPal.current; val scope = rememberCoroutineScope()
+    val cb = rememberUpdatedState(onChange); val dn = rememberUpdatedState(onDone); val cv = rememberUpdatedState(cur)
+    Box(Modifier.size((30 * Prefs.btnScale).dp, (28 * Prefs.btnScale).dp).pointerInput(min, max, st) {
+        awaitEachGesture {
+            val d = awaitFirstDown(); d.consume()
+            var acc = cv.value()
+            fun go(mult: Int) {
+                acc = (Math.round((acc + dir * st * mult - min) / st) * st + min).coerceIn(min, max)
+                acc = Math.round(acc * 10000f) / 10000f; cb.value(acc)
+            }
+            go(1)
+            val job = scope.launch { delay(380); var n = 0; while (true) { n++; go(if (n > 45) 10 else if (n > 22) 4 else 1); delay(if (n < 10) 110L else 45L) } }
+            waitForUpOrCancellation(); job.cancel(); dn.value()
+        }
+    }, contentAlignment = Alignment.Center) { Ico(ic, p.text, 15.dp) }
+}
+
+/** Numeric picker: − value +. Hold − / + to change fast; tap the number to type an exact value (decimals allowed). */
 @Composable
 fun LSlider(label: String, value: Float, min: Float, max: Float, onChange: (Float) -> Unit, onDone: () -> Unit = {}, step: Float = 0f,
             extra: @Composable () -> Unit = {}) {
     val p = LocalPal.current
-    Column(Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(label, color = p.dim, fontSize = 11.sp, modifier = Modifier.weight(1f), maxLines = 1)
-            Text(if (step >= 1f) value.toInt().toString() else "%.3f".format(value), color = p.text, fontSize = 11.sp)
-            extra()
+    val st = if (step > 0f) step else niceStep(max - min)
+    var edit by remember { mutableStateOf<String?>(null) }
+    val shape = RoundedCornerShape(8.dp)
+    Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) { Text(label, color = p.dim, fontSize = 10.sp, modifier = Modifier.weight(1f), maxLines = 1); extra() }
+        Row(Modifier.fillMaxWidth().background(p.surfaceHi, shape).border(1.dp, Color.White.copy(alpha = 0.07f), shape), verticalAlignment = Alignment.CenterVertically) {
+            StepBtn(Ic.Minus, -1, { value }, min, max, st, onChange, onDone)
+            Box(Modifier.weight(1f).height((28 * Prefs.btnScale).dp).background(p.surface).pressable({ edit = fmtNum(value, st) }), contentAlignment = Alignment.Center) {
+                Text(fmtNum(value, st), color = p.text, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+            }
+            StepBtn(Ic.Plus, 1, { value }, min, max, st, onChange, onDone)
         }
-        SlimSlider(value, min, max, onChange, onDone, step)
+    }
+    edit?.let { t0 ->
+        var t by remember { mutableStateOf(t0) }
+        val parsed = t.trim().replace(',', '.').toFloatOrNull()
+        fun ok() { if (parsed != null) { onChange(parsed.coerceIn(min, max)); onDone() }; edit = null }
+        AlertDialog(onDismissRequest = { edit = null }, containerColor = p.surface, title = { Title(label) },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(t, { t = it.filter { c -> c.isDigit() || c == '.' || c == ',' || c == '-' } }, singleLine = true,
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Text, imeAction = androidx.compose.ui.text.input.ImeAction.Done),
+                    keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { ok() }), modifier = Modifier.fillMaxWidth())
+                Dim("Range ${fmtNum(min, st)} to ${fmtNum(max, st)}. Decimals are fine.")
+            } },
+            confirmButton = { Btn("Set", { ok() }, primary = true, enabled = parsed != null) }, dismissButton = { Btn("Cancel", { edit = null }) })
     }
 }
 

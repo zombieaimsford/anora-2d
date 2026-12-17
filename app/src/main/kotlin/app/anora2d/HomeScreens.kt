@@ -202,8 +202,10 @@ fun SettingsScreen(onBack: () -> Unit) {
         Section("Appearance") {
             Dim("Theme (also on the home screen button)")
             FlowRow2 { PALETTES.forEachIndexed { i, t -> Chip(t.name, Prefs.theme == i) { Prefs.theme = i; Prefs.save() } } }
-            LSlider("Interface size (buttons, sliders, panels)", Prefs.uiScale, 0.6f, 1.3f, { Prefs.uiScale = (it * 20).roundToInt() / 20f }, { Prefs.save() })
-            LSlider("Text size", Prefs.fontScale, 0.8f, 1.6f, { Prefs.fontScale = (it * 20).roundToInt() / 20f }, { Prefs.save() })
+            LSlider("Interface size (everything)", Prefs.uiScale, 0.3f, 1.4f, { Prefs.uiScale = (it * 20).roundToInt() / 20f }, { Prefs.save() }, 0.05f)
+            LSlider("Buttons and icons", Prefs.btnScale, 0.4f, 1.6f, { Prefs.btnScale = (it * 20).roundToInt() / 20f }, { Prefs.save() }, 0.05f)
+            LSlider("Hint text", Prefs.hintScale, 0.4f, 1.4f, { Prefs.hintScale = (it * 20).roundToInt() / 20f }, { Prefs.save() }, 0.05f)
+            LSlider("Text size", Prefs.fontScale, 0.4f, 1.6f, { Prefs.fontScale = (it * 20).roundToInt() / 20f }, { Prefs.save() }, 0.05f)
             Btn("Reset panel sizes in the editor", { Prefs.resetLayout() })
             Toggle("Smooth animations", Prefs.animations) { Prefs.animations = it; Prefs.save() }
         }
