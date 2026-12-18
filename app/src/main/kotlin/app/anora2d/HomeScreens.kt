@@ -88,14 +88,18 @@ fun HomeScreen(onOpen: (Project) -> Unit, onSettings: () -> Unit, onFiles: () ->
     var deleting by remember { mutableStateOf<Project?>(null) }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(40.dp).background(Brush.linearGradient(listOf(Color(0xFF1B2124), Color(0xFF070809))), CircleShape).border(1.dp, pal.accent.copy(alpha = 0.55f), CircleShape), contentAlignment = Alignment.Center) {
+                Text("a", color = pal.text, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
-                Text("Anora 2D", color = pal.text, fontSize = 30.sp, fontWeight = FontWeight.ExtraBold)
+                Text("ANORA 2D", color = pal.text, fontSize = 17.sp, fontWeight = FontWeight.ExtraBold, letterSpacing = 2.sp)
                 Dim("Offline editor + compositor")
             }
-            Btn("◐ ${PALETTES[Prefs.theme].name}", { Prefs.theme = (Prefs.theme + 1) % PALETTES.size; Prefs.save() })
+            Btn(PALETTES[Prefs.theme].name, { Prefs.theme = (Prefs.theme + 1) % PALETTES.size; Prefs.save() })
         }
         Row(Modifier.fillMaxWidth().padding(bottom = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Btn("＋ New project", { showNew = true }, Modifier.weight(1f), primary = true)
+            Btn("New project", { showNew = true }, Modifier.weight(1f), primary = true)
             Btn("Files", onFiles); Btn("Settings", onSettings)
         }
         if (projects.isEmpty()) {
@@ -106,17 +110,17 @@ fun HomeScreen(onOpen: (Project) -> Unit, onSettings: () -> Unit, onFiles: () ->
             }
         } else LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
             items(projects, key = { it.id }) { p ->
-                Glass(Modifier.fillMaxWidth().pressable({ onOpen(p) }), corner = 40, glow = p === projects.first()) {
-                    Row(Modifier.padding(horizontal = 18.dp, vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(46.dp).clip(CircleShape).background(Brush.linearGradient(listOf(pal.accent, pal.accent2))), contentAlignment = Alignment.Center) {
-                            Text(if (p.mode == 0) "✂" else "◈", color = pal.bg, fontSize = 20.sp)
+                Glass(Modifier.fillMaxWidth().pressable({ onOpen(p) }), corner = 14, glow = p === projects.first()) {
+                    Row(Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.size(38.dp).clip(RoundedCornerShape(10.dp)).background(Brush.linearGradient(listOf(pal.accent, pal.accent2))), contentAlignment = Alignment.Center) {
+                            Ico(if (p.mode == 0) Ic.Cut else Ic.Layers, pal.bg, 18.dp)
                         }
                         Spacer(Modifier.width(14.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(p.name, color = pal.text, fontWeight = FontWeight.Bold, fontSize = 16.sp, maxLines = 1)
+                            Text(p.name, color = pal.text, fontWeight = FontWeight.Bold, fontSize = 14.sp, maxLines = 1)
                             Dim("${p.w}×${p.h} · ${p.fps.roundToInt()} fps · ${p.layers.size} layers · ${DateFormat.getDateInstance(DateFormat.SHORT).format(Date(p.modified))}")
                         }
-                        Text("✕", color = pal.dim, fontSize = 18.sp, modifier = Modifier.pressable({ deleting = p }).padding(10.dp))
+                        IconBtn(Ic.Trash, { deleting = p }, size = 30, iconSize = 16)
                     }
                 }
             }
@@ -153,19 +157,24 @@ fun FilesScreen(onBack: () -> Unit, onPick: ((File) -> Unit)?) {
     val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri: Uri? ->
         val f = selected; if (uri != null && f != null && f.isFile) ctx.contentResolver.openOutputStream(uri)?.use { o -> f.inputStream().use { it.copyTo(o) } }
     }
-    val files = remember(dir, tick) { (dir.listFiles() ?: emptyArray()).sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) }
+    var query by remember { mutableStateOf("") }
+    val files = remember(dir, tick, query) {
+        val all = if (query.isBlank()) (dir.listFiles() ?: emptyArray()).toList() else dir.walkTopDown().filter { it.name.contains(query.trim(), true) && it != dir }.take(400).toList()
+        all.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
+    }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-        Row(Modifier.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Btn("‹ Back", { if (dir != root && onPick == null) dir = dir.parentFile ?: root else onBack() })
-            Spacer(Modifier.width(12.dp)); Title("Files", Modifier.weight(1f))
+        Row(Modifier.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconBtn(Ic.Back, { if (dir != root && onPick == null) dir = dir.parentFile ?: root else onBack() })
+            Spacer(Modifier.width(10.dp)); Title("Files", Modifier.weight(1f))
         }
+        SearchField(query, { query = it }, "Search files and folders", Modifier.fillMaxWidth().padding(bottom = 8.dp))
         Dim(dir.path.removePrefix(root.parentFile?.path ?: "") .ifEmpty { "/" }, Modifier.padding(bottom = 8.dp))
-        if (dir != root) Btn("↑ Up", { dir = dir.parentFile ?: root }, Modifier.padding(bottom = 8.dp))
+        if (dir != root && query.isBlank()) Btn("Up one folder", { dir = dir.parentFile ?: root }, Modifier.padding(bottom = 8.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(files, key = { it.path }) { f ->
-                Glass(Modifier.fillMaxWidth().pressable({ if (f.isDirectory) dir = f else selected = f }), corner = 30) {
-                    Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (f.isDirectory) "▣" else when (Media.kind(f)) { LT.VIDEO -> "▶"; LT.IMAGE -> "▨"; else -> "▫" }, color = pal.accent, fontSize = 20.sp)
+                Glass(Modifier.fillMaxWidth().pressable({ if (f.isDirectory) { dir = f; query = "" } else selected = f }), corner = 12) {
+                    Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Ico(if (f.isDirectory) Ic.Folder else when (Media.kind(f)) { LT.VIDEO -> Ic.Video; LT.IMAGE -> Ic.Image; else -> Ic.File }, pal.accent, 20.dp)
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) { Text(f.name, color = pal.text, maxLines = 1, fontSize = 14.sp); Dim(if (f.isDirectory) "${f.listFiles()?.size ?: 0} items" else sizeText(f.length())) }
                     }
@@ -189,11 +198,13 @@ fun sizeText(b: Long): String = if (b > 1 shl 30) "%.1f GB".format(b / 107374182
 fun SettingsScreen(onBack: () -> Unit) {
     val pal = LocalPal.current
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp).verticalScroll(rememberScrollState())) {
-        Row(Modifier.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) { Btn("‹ Back", { Prefs.save(); onBack() }); Spacer(Modifier.width(12.dp)); Title("Settings") }
+        Row(Modifier.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) { IconBtn(Ic.Back, { Prefs.save(); onBack() }); Spacer(Modifier.width(10.dp)); Title("Settings") }
         Section("Appearance") {
             Dim("Theme (also on the home screen button)")
             FlowRow2 { PALETTES.forEachIndexed { i, t -> Chip(t.name, Prefs.theme == i) { Prefs.theme = i; Prefs.save() } } }
-            LSlider("Interface text size", Prefs.fontScale, 0.8f, 1.6f, { Prefs.fontScale = (it * 20).roundToInt() / 20f }, { Prefs.save() })
+            LSlider("Interface size (buttons, sliders, panels)", Prefs.uiScale, 0.6f, 1.3f, { Prefs.uiScale = (it * 20).roundToInt() / 20f }, { Prefs.save() })
+            LSlider("Text size", Prefs.fontScale, 0.8f, 1.6f, { Prefs.fontScale = (it * 20).roundToInt() / 20f }, { Prefs.save() })
+            Btn("Reset panel sizes in the editor", { Prefs.resetLayout() })
             Toggle("Smooth animations", Prefs.animations) { Prefs.animations = it; Prefs.save() }
         }
         Section("Performance") {
@@ -213,12 +224,12 @@ fun SettingsScreen(onBack: () -> Unit) {
             Toggle("Autosave after every change", Prefs.autosave) { Prefs.autosave = it; Prefs.save() }
             LSlider("HDR / EXR preview exposure (stops)", Prefs.exposure, -6f, 6f, { Prefs.exposure = it }, { Prefs.save() })
         }
-        Section("About") { Dim("Anora 2D 0.1 · everything runs on this device, no network is used.") }
+        Section("About") { Dim("Anora 2D · everything runs on this device, no network is used.") }
         Spacer(Modifier.height(30.dp))
     }
 }
 
 @Composable
 fun Section(title: String, content: @Composable ColumnScope.() -> Unit) {
-    Glass(Modifier.fillMaxWidth().padding(bottom = 12.dp)) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) { Title(title); content() } }
+    Glass(Modifier.fillMaxWidth().padding(bottom = 10.dp)) { Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) { Title(title); content() } }
 }
