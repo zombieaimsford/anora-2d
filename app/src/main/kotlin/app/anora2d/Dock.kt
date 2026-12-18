@@ -27,6 +27,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
 import java.io.File
+import androidx.compose.foundation.lazy.items
 
 /**
  * A panel that can be resized by dragging any of its four sides or four corners (grip pills sit on every side, like a bottom sheet).
@@ -209,7 +210,7 @@ fun StorageBrowser(ws: Workspace, onImported: () -> Unit) {
                 else perm.launch(DeviceMedia.permissions()) }, primary = true)
         }
         androidx.compose.foundation.lazy.LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            androidx.compose.foundation.lazy.items(items, key = { it.path }) { f ->
+            items(items, key = { it.path }) { f ->
                 val sel = f in picked; val k = if (f.isDirectory) -2 else Media.kind(f)
                 Row(Modifier.fillMaxWidth().background(if (sel) p.accent.copy(alpha = 0.16f) else Color.Transparent, RoundedCornerShape(9.dp))
                     .pressable({ if (f.isDirectory) { dir = f; q = "" } else if (sel) picked.remove(f) else picked.add(f) }).padding(6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
