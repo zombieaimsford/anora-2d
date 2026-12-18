@@ -7,6 +7,8 @@ import android.content.Context
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
  * On-device neural video matting (Robust Video Matting, ONNX).  The network is recurrent: it carries hidden state from frame
@@ -64,4 +66,53 @@ object Ai {
         }
         override fun close() { try { sess.close() } catch (e: Exception) {} }
     }
+}
+
+/**
+ * Depth Anything V2 Small (Apache-2.0, ONNX) - the default depth source for depth of field.  Output convention matches the
+ * classical generator: 0 = near, 1 = far.  Weights are bundled by the build; nothing is downloaded at run time.
+ */
+object DepthAi {
+    const val ASSET = "models/depth_anything_v2_small.onnx"
+    private fun modelFile(ctx: Context): File = File(File(ctx.filesDir, "models").also { it.mkdirs() }, "depth.onnx")
+    fun available(ctx: Context): Boolean {
+        val f = modelFile(ctx); if (f.exists() && f.length() > 1000) return true
+        return try { ctx.assets.open(ASSET).use { i -> f.outputStream().use { i.copyTo(it) } }; true } catch (e: Exception) { f.delete(); false }
+    }
+    private val env: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
+    private var sess: OrtSession? = null
+    private var lo = Float.NaN; private var hi = Float.NaN
+    private val cache = object : LinkedHashMap<String, FloatArray>(16, 0.75f, true) { override fun removeEldestEntry(e: MutableMap.MutableEntry<String, FloatArray>?) = size > 12 }
+    private val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f); private val STD = floatArrayOf(0.229f, 0.224f, 0.225f)
+
+    @Synchronized private fun infer(ctx: Context, planar: FloatArray, w: Int, h: Int, temporal: Boolean): FloatArray {
+        val sn = sess ?: run { val o = OrtSession.SessionOptions(); o.setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 6)); env.createSession(modelFile(ctx).path, o).also { sess = it } }
+        val plane = w * h
+        for (k in 0 until 3) for (i in 0 until plane) planar[k * plane + i] = (planar[k * plane + i] - MEAN[k]) / STD[k]
+        val bb = ByteBuffer.allocateDirect(planar.size * 4).order(ByteOrder.nativeOrder()); bb.asFloatBuffer().put(planar)
+        val t = OnnxTensor.createTensor(env, bb.asFloatBuffer().also { it.rewind() }, longArrayOf(1, 3, h.toLong(), w.toLong()))
+        try {
+            sn.run(mapOf(sn.inputNames.first() to t)).use { res ->
+                val ot = res.get(0) as OnnxTensor; val fb = ot.floatBuffer; val raw = FloatArray(fb.remaining()); fb.get(raw)
+                if (raw.size != plane) throw IllegalStateException("Unexpected depth output size ${raw.size}")
+                var mn = Float.MAX_VALUE; var mx = -Float.MAX_VALUE; for (v in raw) { if (v < mn) mn = v; if (v > mx) mx = v }
+                if (temporal && !lo.isNaN()) { lo = lo * 0.7f + mn * 0.3f; hi = hi * 0.7f + mx * 0.3f } else { lo = mn; hi = mx }   // steady range between video frames
+                val inv = 1f / (hi - lo).coerceAtLeast(1e-6f)
+                return FloatArray(plane) { 1f - ((raw[it] - lo) * inv).coerceIn(0f, 1f) }   // model gives near = large; engine wants near = 0
+            }
+        } finally { t.close() }
+    }
+
+    /** Native 1-channel depth buffer (w x hh) for the picture in native buffer [h], or 0 if the model is unavailable. */
+    fun depthBuf(ctx: Context, h: Long, w: Int, hh: Int, key: String, temporal: Boolean = true): Long {
+        if (!Prefs.aiDepth || !available(ctx)) return 0L
+        return try {
+            val longSide = if (Prefs.tier >= 2) 700f else 518f; val sc = longSide / max(w, hh)
+            val mw = max(14, ((w * sc) / 14f).roundToInt() * 14); val mh = max(14, ((hh * sc) / 14f).roundToInt() * 14)
+            val ck = "$key:$mw"
+            val d = synchronized(cache) { cache[ck] } ?: infer(ctx, Native.nToPlanar(h, mw, mh), mw, mh, temporal).also { synchronized(cache) { cache[ck] = it } }
+            val m = Native.nMatteFromFloats(d, mw, mh); val full = Native.nResizeMatte(m, w, hh); Native.nFree(m); full
+        } catch (e: Throwable) { 0L }
+    }
+    fun clearCache() { synchronized(cache) { cache.clear() }; lo = Float.NaN; hi = Float.NaN }
 }

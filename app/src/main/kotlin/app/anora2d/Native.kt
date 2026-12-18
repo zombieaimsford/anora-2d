@@ -45,6 +45,7 @@ object Native {
     @JvmStatic external fun nApplyLut(h: Long, path: String, amount: Float): Boolean
     @JvmStatic external fun nExportCube(params: FloatArray, n: Int, path: String): Boolean
     @JvmStatic external fun nToPlanar(h: Long, w: Int, hh: Int): FloatArray
+    @JvmStatic external fun nGetChannel(h: Long, ch: Int): FloatArray
     @JvmStatic external fun nMatteFromFloats(data: FloatArray, w: Int, hh: Int): Long
     @JvmStatic external fun nBench(): Float
 }

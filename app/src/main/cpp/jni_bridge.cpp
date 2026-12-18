@@ -257,4 +257,9 @@ FN(jfloatArray, nToPlanar)(JNIEnv* e, jclass, jlong h, jint W, jint H2) {
     for (int k = 0; k < 3; k++) o[(size_t)k * W * H2 + (size_t)y * W + x] = clamp01(enc(s[k] * ia)); } });
   return mkArr(e, o);
 }
+FN(jfloatArray, nGetChannel)(JNIEnv* e, jclass, jlong h, jint ch) {  // raw float values of one channel
+  Buf* b = B(h); int k = std::min((int)ch, b->c - 1); std::vector<float> o(b->n());
+  for (size_t i = 0; i < b->n(); i++) o[i] = b->d[i * b->c + k];
+  return mkArr(e, o);
+}
 FN(jlong, nMatteFromFloats)(JNIEnv* e, jclass, jfloatArray data, jint W, jint H2) { FA d(e, data); Buf* b = new Buf(W, H2, 1); std::memcpy(b->d.data(), d.p, std::min((size_t)d.n, b->d.size()) * 4); return H(b); }

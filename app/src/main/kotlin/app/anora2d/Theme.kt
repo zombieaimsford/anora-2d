@@ -10,13 +10,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -27,7 +21,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -39,9 +32,9 @@ import androidx.compose.ui.platform.LocalDensity
 class Palette(val name: String, val bg: Color, val surface: Color, val surfaceHi: Color, val accent: Color, val accent2: Color, val text: Color, val dim: Color)
 
 val PALETTES = listOf(
-    Palette("Frost", Color(0xFF080A0B), Color(0xFF111517), Color(0xFF1A2023), Color(0xFF3DDC97), Color(0xFF9BF2CB), Color(0xFFEEF4F1), Color(0xFF7F8B87)),
     Palette("Midnight", Color(0xFF07090F), Color(0xFF12151F), Color(0xFF1B2030), Color(0xFF2F6BFF), Color(0xFF63E6BE), Color(0xFFF2F5FF), Color(0xFF8B93A7)),
     Palette("Neon", Color(0xFF0A0709), Color(0xFF181015), Color(0xFF241820), Color(0xFFFF4FB8), Color(0xFFFFB3E0), Color(0xFFFFF1F8), Color(0xFFA08493)),
+    Palette("Emerald", Color(0xFF060A08), Color(0xFF101813), Color(0xFF18241C), Color(0xFF22D37A), Color(0xFFA7F3D0), Color(0xFFEFFFF6), Color(0xFF86A394)),
     Palette("Violet", Color(0xFF09070F), Color(0xFF16121F), Color(0xFF211B30), Color(0xFF9B5CFF), Color(0xFFD8B4FE), Color(0xFFF6F0FF), Color(0xFF9A8FB3)),
     Palette("Amber", Color(0xFF0B0805), Color(0xFF1A140D), Color(0xFF271E13), Color(0xFFFFA726), Color(0xFFFFD699), Color(0xFFFFF7EB), Color(0xFFA89A86)),
     Palette("Mono", Color(0xFF0A0A0A), Color(0xFF171717), Color(0xFF232323), Color(0xFFE8E8E8), Color(0xFF9E9E9E), Color(0xFFFFFFFF), Color(0xFF8A8A8A)),
@@ -51,10 +44,6 @@ object Prefs {
     private lateinit var sp: SharedPreferences
     var theme by mutableIntStateOf(0)
     var fontScale by mutableFloatStateOf(1f)
-    var uiScale by mutableFloatStateOf(0.9f)   // overall size of buttons, sliders and panels
-    var dockFrac by mutableFloatStateOf(0.36f) // landscape: width share of the inspector dock
-    var dockFracP by mutableFloatStateOf(0.40f) // portrait: height share of the inspector dock
-    var tlFrac by mutableFloatStateOf(0.26f)   // height share of the timeline
     var quality by mutableIntStateOf(0)        // 0 auto, 1 low, 2 medium, 3 high
     var threads by mutableIntStateOf(0)        // 0 auto
     var cacheMb by mutableIntStateOf(256)
@@ -64,23 +53,21 @@ object Prefs {
     var animations by mutableStateOf(true)
     var showScopes by mutableStateOf(true)
     var autosave by mutableStateOf(true)
+    var aiDepth by mutableStateOf(true)         // Depth Anything V2 Small for depth of field
     var exposure by mutableFloatStateOf(0f)    // EXR/HDR preview exposure (stops)
     var tier = 1                                // measured at start: 0 slow .. 2 fast
 
     fun init(ctx: Context) {
         sp = ctx.getSharedPreferences("anora", Context.MODE_PRIVATE)
-        theme = sp.getInt("theme", 0).coerceIn(0, PALETTES.size - 1); fontScale = sp.getFloat("font", 1f); quality = sp.getInt("quality", 0); threads = sp.getInt("threads", 0)
-        uiScale = sp.getFloat("ui", 0.9f); dockFrac = sp.getFloat("dockF", 0.36f); dockFracP = sp.getFloat("dockFP", 0.40f); tlFrac = sp.getFloat("tlF", 0.26f)
+        theme = sp.getInt("theme", 0); fontScale = sp.getFloat("font", 1f); quality = sp.getInt("quality", 0); threads = sp.getInt("threads", 0)
         cacheMb = sp.getInt("cache", 256); defCodec = sp.getString("codec", "avc") ?: "avc"; defBitrate = sp.getInt("br", 12); defFps = sp.getInt("fps", 30)
-        animations = sp.getBoolean("anim", true); showScopes = sp.getBoolean("scopes", true); autosave = sp.getBoolean("autosave", true); exposure = sp.getFloat("exposure", 0f)
+        animations = sp.getBoolean("anim", true); showScopes = sp.getBoolean("scopes", true); autosave = sp.getBoolean("autosave", true); exposure = sp.getFloat("exposure", 0f); aiDepth = sp.getBoolean("aidepth", true)
     }
     fun save() {
         sp.edit().putInt("theme", theme).putFloat("font", fontScale).putInt("quality", quality).putInt("threads", threads).putInt("cache", cacheMb)
-            .putFloat("ui", uiScale).putFloat("dockF", dockFrac).putFloat("dockFP", dockFracP).putFloat("tlF", tlFrac)
             .putString("codec", defCodec).putInt("br", defBitrate).putInt("fps", defFps).putBoolean("anim", animations).putBoolean("scopes", showScopes)
-            .putBoolean("autosave", autosave).putFloat("exposure", exposure).apply()
+            .putBoolean("aidepth", aiDepth).putBoolean("autosave", autosave).putFloat("exposure", exposure).apply()
     }
-    fun resetLayout() { dockFrac = 0.36f; dockFracP = 0.40f; tlFrac = 0.26f; save() }
 }
 
 val LocalPal = staticCompositionLocalOf { PALETTES[0] }
@@ -88,7 +75,7 @@ val LocalPal = staticCompositionLocalOf { PALETTES[0] }
 @Composable
 fun AnoraTheme(content: @Composable () -> Unit) {
     val t = PALETTES[Prefs.theme.coerceIn(0, PALETTES.size - 1)]
-    val dur = if (Prefs.animations) 400 else 0
+    val dur = if (Prefs.animations) 500 else 0
     val bg by animateColorAsState(t.bg, tween(dur), label = "bg")
     val su by animateColorAsState(t.surface, tween(dur), label = "su")
     val sh by animateColorAsState(t.surfaceHi, tween(dur), label = "sh")
@@ -100,7 +87,7 @@ fun AnoraTheme(content: @Composable () -> Unit) {
     val d = LocalDensity.current
     val scheme = darkColorScheme(primary = ac, onPrimary = bg, secondary = a2, background = bg, onBackground = tx, surface = su, onSurface = tx,
         surfaceVariant = sh, onSurfaceVariant = di, outline = di)
-    CompositionLocalProvider(LocalPal provides pal, LocalDensity provides Density(d.density * Prefs.uiScale.coerceIn(0.6f, 1.4f), Prefs.fontScale)) {
+    CompositionLocalProvider(LocalPal provides pal, LocalDensity provides Density(d.density, Prefs.fontScale)) {
         MaterialTheme(colorScheme = scheme) { Box(Modifier.fillMaxSize().background(bg)) { content() } }
     }
 }
@@ -109,129 +96,68 @@ fun AnoraTheme(content: @Composable () -> Unit) {
 fun Modifier.pressable(onClick: () -> Unit, enabled: Boolean = true): Modifier {
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
-    val s by animateFloatAsState(if (pressed && Prefs.animations) 0.95f else 1f, spring(dampingRatio = 0.6f, stiffness = 700f), label = "press")
-    return this.scale(s).alpha(if (enabled) 1f else 0.38f).clickable(interactionSource = src, indication = null, enabled = enabled, onClick = onClick)
+    val s by animateFloatAsState(if (pressed && Prefs.animations) 0.94f else 1f, spring(dampingRatio = 0.5f, stiffness = 600f), label = "press")
+    return this.scale(s).alpha(if (enabled) 1f else 0.4f).clickable(interactionSource = src, indication = null, enabled = enabled, onClick = onClick)
 }
 
-/** Frosted surface: soft vertical gradient with a faint light rim. */
 @Composable
-fun Glass(modifier: Modifier = Modifier, corner: Int = 14, glow: Boolean = false, content: @Composable BoxScope.() -> Unit) {
+fun Glass(modifier: Modifier = Modifier, corner: Int = 24, glow: Boolean = false, content: @Composable BoxScope.() -> Unit) {
     val p = LocalPal.current
-    val shape = RoundedCornerShape(minOf(corner, 16).dp)
-    val bg = if (glow) Brush.horizontalGradient(listOf(p.accent.copy(alpha = 0.30f), p.accent.copy(alpha = 0.10f)))
+    val shape = RoundedCornerShape(corner.dp)
+    val bg = if (glow) Brush.horizontalGradient(listOf(p.accent.copy(alpha = 0.85f), p.accent.copy(alpha = 0.35f)))
              else Brush.verticalGradient(listOf(p.surfaceHi, p.surface))
-    Box(modifier.background(bg, shape).border(BorderStroke(1.dp, if (glow) p.accent.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.06f)), shape), content = content)
+    Box(modifier.background(bg, shape).border(BorderStroke(1.dp, if (glow) p.accent2.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.07f)), shape), content = content)
 }
 
 @Composable
 fun Btn(text: String, onClick: () -> Unit, modifier: Modifier = Modifier, primary: Boolean = false, enabled: Boolean = true) {
     val p = LocalPal.current
-    val shape = RoundedCornerShape(8.dp)
-    Box(modifier.background(if (primary) p.accent else p.surfaceHi, shape).border(1.dp, Color.White.copy(alpha = if (primary) 0f else 0.07f), shape)
-        .pressable(onClick, enabled).padding(horizontal = 11.dp, vertical = 7.dp), contentAlignment = Alignment.Center) {
-        Text(text, color = if (primary) p.bg else p.text, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, maxLines = 1)
+    val shape = RoundedCornerShape(50)
+    Box(modifier.background(if (primary) p.accent else p.surfaceHi, shape).border(1.dp, Color.White.copy(alpha = 0.08f), shape)
+        .pressable(onClick, enabled).padding(horizontal = 16.dp, vertical = 10.dp), contentAlignment = Alignment.Center) {
+        Text(text, color = if (primary) p.bg else p.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1)
     }
-}
-
-/** Compact square icon button for toolbars. */
-@Composable
-fun IconBtn(ic: Ic, onClick: () -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true, active: Boolean = false, primary: Boolean = false, size: Int = 30, iconSize: Int = 17) {
-    val p = LocalPal.current
-    val shape = RoundedCornerShape(8.dp)
-    val bg = if (primary) p.accent else if (active) p.accent.copy(alpha = 0.22f) else Color.Transparent
-    val tint = if (primary) p.bg else if (active) p.accent else p.text
-    Box(modifier.size(size.dp).background(bg, shape).pressable(onClick, enabled), contentAlignment = Alignment.Center) { Ico(ic, tint, iconSize.dp) }
 }
 
 @Composable
 fun Chip(text: String, selected: Boolean, onClick: () -> Unit) {
     val p = LocalPal.current
-    val bg by animateColorAsState(if (selected) p.accent else p.surfaceHi, tween(180), label = "chip")
-    Box(Modifier.background(bg, RoundedCornerShape(7.dp)).pressable(onClick).padding(horizontal = 10.dp, vertical = 5.dp)) {
-        Text(text, color = if (selected) p.bg else p.text, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+    val bg by animateColorAsState(if (selected) p.accent else p.surfaceHi, tween(200), label = "chip")
+    Box(Modifier.background(bg, RoundedCornerShape(50)).pressable(onClick).padding(horizontal = 14.dp, vertical = 8.dp)) {
+        Text(text, color = if (selected) p.bg else p.text, fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
 
 @Composable
-fun Dim(text: String, modifier: Modifier = Modifier) = Text(text, color = LocalPal.current.dim, fontSize = 11.sp, lineHeight = 15.sp, modifier = modifier)
+fun Dim(text: String, modifier: Modifier = Modifier) = Text(text, color = LocalPal.current.dim, fontSize = 12.sp, modifier = modifier)
 
 @Composable
-fun Title(text: String, modifier: Modifier = Modifier) = Text(text, color = LocalPal.current.text, fontSize = 15.sp, fontWeight = FontWeight.Bold, modifier = modifier)
-
-/** Thin professional slider: 4dp track, small thumb, drag anywhere on the row. */
-@Composable
-fun SlimSlider(value: Float, min: Float, max: Float, onChange: (Float) -> Unit, onDone: () -> Unit = {}, step: Float = 0f, modifier: Modifier = Modifier, height: Int = 22) {
-    val p = LocalPal.current
-    val cb = rememberUpdatedState(onChange); val dn = rememberUpdatedState(onDone)
-    var w by remember { mutableFloatStateOf(1f) }
-    fun at(x: Float): Float {
-        var v = min + (x / w).coerceIn(0f, 1f) * (max - min)
-        if (step >= 1f) v = min + Math.round((v - min) / step) * step
-        return v.coerceIn(min, max)
-    }
-    val frac = if (max > min) ((value - min) / (max - min)).coerceIn(0f, 1f) else 0f
-    Box(modifier.height(height.dp).fillMaxWidth()
-        .pointerInput(min, max, step) { detectTapGestures { o -> w = size.width.toFloat(); cb.value(at(o.x)); dn.value() } }
-        .pointerInput(min, max, step) { detectHorizontalDragGestures(onDragStart = { o -> w = size.width.toFloat(); cb.value(at(o.x)) }, onDragEnd = { dn.value() }, onDragCancel = { dn.value() }) { ch, _ -> w = size.width.toFloat(); cb.value(at(ch.position.x)); ch.consume() } },
-        contentAlignment = Alignment.CenterStart) {
-        androidx.compose.foundation.Canvas(Modifier.fillMaxSize()) {
-            val cy = size.height / 2f; val th = 3.dp.toPx(); val r = 6.dp.toPx(); val x = r + (size.width - 2 * r) * frac
-            drawRoundRect(p.surfaceHi, Offset(0f, cy - th / 2), androidx.compose.ui.geometry.Size(size.width, th), androidx.compose.ui.geometry.CornerRadius(th))
-            drawRoundRect(p.accent, Offset(0f, cy - th / 2), androidx.compose.ui.geometry.Size(x, th), androidx.compose.ui.geometry.CornerRadius(th))
-            drawCircle(p.text, r, Offset(x, cy)); drawCircle(p.accent, r - 2.5.dp.toPx(), Offset(x, cy))
-        }
-    }
-}
+fun Title(text: String, modifier: Modifier = Modifier) = Text(text, color = LocalPal.current.text, fontSize = 20.sp, fontWeight = FontWeight.Bold, modifier = modifier)
 
 @Composable
 fun LSlider(label: String, value: Float, min: Float, max: Float, onChange: (Float) -> Unit, onDone: () -> Unit = {}, step: Float = 0f,
             extra: @Composable () -> Unit = {}) {
     val p = LocalPal.current
-    Column(Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(label, color = p.dim, fontSize = 11.sp, modifier = Modifier.weight(1f), maxLines = 1)
-            Text(if (step >= 1f) value.toInt().toString() else "%.3f".format(value), color = p.text, fontSize = 11.sp)
+            Text(label, color = p.dim, fontSize = 12.sp, modifier = Modifier.weight(1f))
+            Text(if (step >= 1f) value.toInt().toString() else "%.3f".format(value), color = p.text, fontSize = 12.sp)
             extra()
         }
-        SlimSlider(value, min, max, onChange, onDone, step)
+        val steps = if (step >= 1f) ((max - min) / step).toInt() - 1 else 0
+        Slider(value = value.coerceIn(min, max), onValueChange = onChange, onValueChangeFinished = onDone, valueRange = min..max, steps = steps.coerceAtLeast(0),
+            colors = SliderDefaults.colors(thumbColor = p.accent, activeTrackColor = p.accent, inactiveTrackColor = p.surfaceHi))
     }
 }
 
 @Composable
 fun Toggle(label: String, value: Boolean, onChange: (Boolean) -> Unit) {
     val p = LocalPal.current
-    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, color = p.text, fontSize = 12.5.sp, modifier = Modifier.weight(1f))
-        Box(Modifier.size(34.dp, 20.dp).background(if (value) p.accent else p.surfaceHi, RoundedCornerShape(10.dp)).pressable({ onChange(!value) }).padding(2.dp)) {
-            Box(Modifier.align(if (value) Alignment.CenterEnd else Alignment.CenterStart).size(16.dp).background(if (value) p.bg else p.dim, CircleShape))
-        }
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, color = p.text, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        Switch(checked = value, onCheckedChange = onChange, colors = SwitchDefaults.colors(checkedTrackColor = p.accent, checkedThumbColor = p.bg))
     }
 }
 
 @Composable
 fun Dot(color: Color, size: Int = 10) = Box(Modifier.size(size.dp).background(color, CircleShape))
-
-/** Draggable divider between two resizable regions. vertical = the bar is a vertical line (drag left/right). */
-@Composable
-fun Splitter(vertical: Boolean, onDrag: (Float) -> Unit, onDone: () -> Unit = {}) {
-    val p = LocalPal.current
-    val m = if (vertical) Modifier.width(12.dp).fillMaxHeight() else Modifier.height(12.dp).fillMaxWidth()
-    Box(m.pointerInput(vertical) { detectDragGestures(onDragEnd = onDone, onDragCancel = onDone) { ch, d -> ch.consume(); onDrag(if (vertical) d.x else d.y) } }, contentAlignment = Alignment.Center) {
-        Box((if (vertical) Modifier.width(3.dp).height(36.dp) else Modifier.height(3.dp).width(36.dp)).background(p.dim.copy(alpha = 0.55f), RoundedCornerShape(2.dp)))
-    }
-}
-
-@Composable
-fun SearchField(value: String, onChange: (String) -> Unit, hint: String, modifier: Modifier = Modifier) {
-    val p = LocalPal.current
-    Row(modifier.background(p.surfaceHi, RoundedCornerShape(9.dp)).border(1.dp, Color.White.copy(alpha = 0.07f), RoundedCornerShape(9.dp)).padding(horizontal = 9.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-        Ico(Ic.Search, p.dim, 15.dp)
-        Spacer(Modifier.width(7.dp))
-        Box(Modifier.weight(1f)) {
-            if (value.isEmpty()) Text(hint, color = p.dim, fontSize = 12.5.sp)
-            androidx.compose.foundation.text.BasicTextField(value, onChange, singleLine = true, textStyle = androidx.compose.ui.text.TextStyle(color = p.text, fontSize = 12.5.sp),
-                cursorBrush = androidx.compose.ui.graphics.SolidColor(p.accent), modifier = Modifier.fillMaxWidth())
-        }
-        if (value.isNotEmpty()) IconBtn(Ic.Close, { onChange("") }, size = 18, iconSize = 12)
-    }
-}

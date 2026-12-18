@@ -25,62 +25,73 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.*
 
+val TABS = listOf("Layers", "Transform", "Effects", "Masks", "Track", "Roto", "Colour", "Depth & passes", "Scopes")
+
 @Composable
-fun DockContent(ws: Workspace, tab: String, onBrowse: () -> Unit, onFormat: () -> Unit) {
+fun Panels(ws: Workspace, onImport: () -> Unit, onFiles: () -> Unit, onFormat: () -> Unit) {
     val r = ws.rev
-    if (tab == "media") { Box(Modifier.fillMaxSize().padding(9.dp)) { MediaPanel(ws, onBrowse) }; return }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        when (tab) {
-            "edit" -> EditTab(ws, onBrowse, onFormat)
-            "layers" -> LayersTab(ws, onBrowse)
-            "xform" -> TransformTab(ws)
-            "fx" -> EffectsTab(ws)
-            "masks" -> MasksTab(ws)
-            "track" -> TrackTab(ws)
-            "roto" -> RotoTab(ws)
-            "colour" -> ColourTab(ws)
-            "depth" -> DepthTab(ws)
-            "scopes" -> ScopesTab(ws)
-        }
-    }
+    if (ws.mode == 0) EditorPanel(ws, onImport, onFiles, onFormat) else CompPanel(ws, onImport, onFiles)
 }
 
+// ============================================================ editor mode
 @Composable
-fun PanelHead(title: String, hint: String = "") {
-    Title(title); if (hint.isNotEmpty()) Dim(hint)
-}
-
-// ============================================================ edit tab (editor mode)
-@Composable
-fun EditTab(ws: Workspace, onImport: () -> Unit, onFormat: () -> Unit) {
+fun EditorPanel(ws: Workspace, onImport: () -> Unit, onFiles: () -> Unit, onFormat: () -> Unit) {
     val r = ws.rev; val l = ws.layer; val pal = LocalPal.current
     var text by remember { mutableStateOf<String?>(null) }
-    PanelHead("Edit", "Pick a clip on the timeline, move the playhead, then cut. Drag a clip to move it, drag its ends to trim.")
-    FlowRow2 {
-        Btn("Import", onImport, primary = true)
-        Btn("Split", { ws.split() }, enabled = l != null); Btn("Trim start", { ws.trimIn() }, enabled = l != null); Btn("Trim end", { ws.trimOut() }, enabled = l != null)
-        Btn("Duplicate", { ws.duplicate() }, enabled = l != null); Btn("Delete", { ws.delete() }, enabled = l != null); Btn("Close gaps", { ws.rippleClose() })
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Title("Edit")
+        Dim("Pick a clip on the timeline, move the playhead, then cut. Drag a clip to move it, drag its ends to trim.")
+        FlowRow2 {
+            Btn("＋ Import", onImport, primary = true); Btn("Files", onFiles)
+            Btn("✂ Split here", { ws.split() }, enabled = l != null); Btn("⇤ Trim start", { ws.trimIn() }, enabled = l != null); Btn("⇥ Trim end", { ws.trimOut() }, enabled = l != null)
+            Btn("⧉ Duplicate", { ws.duplicate() }, enabled = l != null); Btn("🗑 Delete", { ws.delete() }, enabled = l != null); Btn("Close gaps", { ws.rippleClose() })
+        }
+        Title("Add")
+        FlowRow2 { Btn("Text", { text = "Your text" }); Btn("Rectangle", { ws.addShape(false) }); Btn("Ellipse", { ws.addShape(true) }); Btn("Colour", { ws.addSolid(0xFF1B2030.toInt()) }) }
+        if (l != null) {
+            Title("Selected: ${l.name}")
+            Dim("Speed")
+            FlowRow2 { listOf(0.25f, 0.5f, 1f, 2f, 4f).forEach { s -> Chip("${s}×", abs(l.speed - s) < 0.01f) {
+                val len = ((l.outF - l.inF) * l.speed / s).roundToInt().coerceAtLeast(1); l.speed = s; l.outF = l.inF + len; if (l.outF > ws.project.dur) ws.project.dur = l.outF; ws.touch(); ws.commit() } } }
+            AnimSlider(ws, "Opacity", l.op, 0f, 1f)
+            AnimSlider(ws, "Scale", l.sx, 0.05f, 4f, also = l.sy)
+            AnimSlider(ws, "Position X", l.px, -ws.project.w.toFloat(), 2f * ws.project.w)
+            AnimSlider(ws, "Position Y", l.py, -ws.project.h.toFloat(), 2f * ws.project.h)
+            Dim("Fade, zoom and move with the ◇ keyframe button beside each slider.")
+        }
+        Title("Project format")
+        Dim("${ws.project.w}×${ws.project.h} · ${ws.project.fps.roundToInt()} fps · ${if (ws.project.codec == "hevc") "HEVC" else "H.264"} · ${ws.project.bitrate / 1_000_000} Mbps — change any time.")
+        Btn("Aspect ratio, resolution, codec, bitrate…", onFormat)
+        Dim("Export from the button at the top: re-rendered video, lossless cut without re-rendering, or PNG / EXR sequences.")
     }
-    Title("Add")
-    FlowRow2 { Btn("Text", { text = "Your text" }); Btn("Rectangle", { ws.addShape(false) }); Btn("Ellipse", { ws.addShape(true) }); Btn("Colour", { ws.addSolid(0xFF1B2030.toInt()) }) }
-    if (l != null) {
-        Title("Selected: ${l.name}")
-        Dim("Speed")
-        FlowRow2 { listOf(0.25f, 0.5f, 1f, 2f, 4f).forEach { s -> Chip("${s}×", abs(l.speed - s) < 0.01f) {
-            val len = ((l.outF - l.inF) * l.speed / s).roundToInt().coerceAtLeast(1); l.speed = s; l.outF = l.inF + len; if (l.outF > ws.project.dur) ws.project.dur = l.outF; ws.touch(); ws.commit() } } }
-        AnimSlider(ws, "Opacity", l.op, 0f, 1f)
-        AnimSlider(ws, "Scale", l.sx, 0.05f, 4f, also = l.sy)
-        AnimSlider(ws, "Position X", l.px, -ws.project.w.toFloat(), 2f * ws.project.w)
-        AnimSlider(ws, "Position Y", l.py, -ws.project.h.toFloat(), 2f * ws.project.h)
-        Dim("Fade, zoom and move with the key diamond beside each slider.")
-    }
-    Title("Project format")
-    Dim("${ws.project.w}×${ws.project.h} · ${ws.project.fps.roundToInt()} fps · ${if (ws.project.codec == "hevc") "HEVC" else "H.264"} · ${ws.project.bitrate / 1_000_000} Mbps")
-    Btn("Aspect ratio, resolution, codec, bitrate…", onFormat)
     text?.let { t0 -> var t by remember { mutableStateOf(t0) }
         AlertDialog(onDismissRequest = { text = null }, containerColor = pal.surface, title = { Title("Text") },
             text = { OutlinedTextField(t, { t = it }, modifier = Modifier.fillMaxWidth()) },
             confirmButton = { Btn("Add", { ws.addText(t); text = null }, primary = true) }, dismissButton = { Btn("Cancel", { text = null }) }) }
+}
+
+// ============================================================ compositing mode
+@Composable
+fun CompPanel(ws: Workspace, onImport: () -> Unit, onFiles: () -> Unit) {
+    var tab by remember { mutableIntStateOf(0) }
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.horizontalScroll(rememberScrollState()).padding(8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            TABS.forEachIndexed { i, n -> Chip(n, tab == i) { tab = i; ws.tool = 0 } }
+        }
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp).padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            when (tab) {
+                0 -> LayersTab(ws, onImport, onFiles)
+                1 -> TransformTab(ws)
+                2 -> EffectsTab(ws)
+                3 -> MasksTab(ws)
+                4 -> TrackTab(ws)
+                5 -> RotoTab(ws)
+                6 -> ColourTab(ws)
+                7 -> DepthTab(ws)
+                8 -> ScopesTab(ws)
+            }
+        }
+    }
 }
 
 @Composable
@@ -92,7 +103,7 @@ fun NeedLayer(ws: Workspace, content: @Composable (Layer) -> Unit) {
 @Composable
 fun KeyBtn(a: Anim, t: Float, onClick: () -> Unit) {
     val p = LocalPal.current
-    Text(if (a.hasKey(t)) "◆" else "◇", color = if (a.animated()) p.accent2 else p.dim, fontSize = 15.sp, modifier = Modifier.pressable(onClick).padding(start = 8.dp, end = 2.dp))
+    Text(if (a.hasKey(t)) "◆" else "◇", color = if (a.animated()) p.accent2 else p.dim, fontSize = 20.sp, modifier = Modifier.pressable(onClick).padding(start = 8.dp, end = 2.dp))
 }
 
 /** Slider bound to an animatable value; the diamond adds / removes a keyframe at the playhead. */
@@ -105,22 +116,22 @@ fun AnimSlider(ws: Workspace, label: String, a: Anim, min: Float, max: Float, st
 }
 
 @Composable
-fun LayersTab(ws: Workspace, onImport: () -> Unit) {
+fun LayersTab(ws: Workspace, onImport: () -> Unit, onFiles: () -> Unit) {
     val r = ws.rev; val pal = LocalPal.current; var text by remember { mutableStateOf<String?>(null) }
     FlowRow2 {
-        Btn("Import", onImport, primary = true); Btn("Solid", { ws.addSolid(0xFF2F6BFF.toInt()) }); Btn("Text", { text = "Your text" })
+        Btn("＋ Import", onImport, primary = true); Btn("Files", onFiles); Btn("Solid", { ws.addSolid(0xFF2F6BFF.toInt()) }); Btn("Text", { text = "Your text" })
         Btn("Shape", { ws.addShape(false) }); Btn("Adjustment", { ws.addAdjustment() })
     }
     Dim("Import many images of the same type at once to get an image / EXR sequence layer.")
     for (l in ws.project.layers.asReversed()) {
         val sel = l.id == ws.selected
-        Glass(Modifier.fillMaxWidth().pressable({ ws.selected = l.id; ws.touch() }), corner = 10, glow = sel) {
-            Row(Modifier.padding(horizontal = 8.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                IconBtn(if (l.visible) Ic.Eye else Ic.EyeOff, { l.visible = !l.visible; ws.touch(); ws.commit() }, size = 26, iconSize = 15)
-                Column(Modifier.weight(1f)) { Text(l.name, color = pal.text, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Glass(Modifier.fillMaxWidth().pressable({ ws.selected = l.id; ws.touch() }), corner = 26, glow = sel) {
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(if (l.visible) "👁" else "—", fontSize = 18.sp, modifier = Modifier.pressable({ l.visible = !l.visible; ws.touch(); ws.commit() }).padding(4.dp))
+                Column(Modifier.weight(1f)) { Text(l.name, color = pal.text, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                     Dim(listOf("Solid", "Image", "Video", "Sequence", "Text", "Shape", "Adjustment")[l.type] + " · " + BLEND_NAMES[l.blend] + if (l.effects.isNotEmpty()) " · ${l.effects.size} fx" else "") }
-                IconBtn(Ic.Up, { ws.selected = l.id; ws.reorder(true) }, size = 26, iconSize = 15)
-                IconBtn(Ic.Down, { ws.selected = l.id; ws.reorder(false) }, size = 26, iconSize = 15)
+                Text("▲", color = pal.dim, modifier = Modifier.pressable({ ws.selected = l.id; ws.reorder(true) }).padding(6.dp))
+                Text("▼", color = pal.dim, modifier = Modifier.pressable({ ws.selected = l.id; ws.reorder(false) }).padding(6.dp))
             }
         }
     }
@@ -154,21 +165,13 @@ fun EffectsTab(ws: Workspace) = NeedLayer(ws) { l ->
     Dim("Add effect"); FlowRow2 { Fx.list.forEach { d -> Chip(d.title, false) { ws.addEffect(d.type) } } }
     l.effects.toList().forEachIndexed { idx, e ->
         val d = Fx.def(e.type)
-        Glass(Modifier.fillMaxWidth(), corner = 12) { Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Glass(Modifier.fillMaxWidth(), corner = 22) { Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(d.title, color = pal.text, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.weight(1f))
-                IconBtn(if (e.enabled) Ic.Eye else Ic.EyeOff, { e.enabled = !e.enabled; ws.touch(); ws.commit() }, size = 26, iconSize = 15)
-                IconBtn(Ic.Close, { ws.edit { l.effects.remove(e) }; ws.commit() }, size = 26, iconSize = 14)
+                Switch(e.enabled, { e.enabled = it; ws.touch(); ws.commit() }, colors = SwitchDefaults.colors(checkedTrackColor = pal.accent, checkedThumbColor = pal.bg))
+                Text("✕", color = pal.dim, fontSize = 18.sp, modifier = Modifier.pressable({ ws.edit { l.effects.remove(e) }; ws.commit() }).padding(8.dp))
             }
             if (d.hint.isNotEmpty()) Dim(d.hint)
-            if (e.type == "gauss") {
-                Dim("Blur type")
-                FlowRow2 { Fx.GAUSS_KINDS.forEachIndexed { i, n -> Chip(n, e.p("kind", 0f).roundToInt() == i) { e.params["kind"]!!.base = i.toFloat(); ws.touch(); ws.commit() } } }
-            }
-            if (e.type == "lens") {
-                Dim("Blur type (bokeh shape)")
-                FlowRow2 { Fx.LENS_KINDS.forEachIndexed { i, n -> Chip(n, e.p("kind", 0f).roundToInt() == i) { e.params["kind"]!!.base = i.toFloat(); ws.touch(); ws.commit() } } }
-            }
             if (e.type == "lens" || e.type == "dgauss") {
                 Dim("Depth source"); FlowRow2 {
                     Chip("Auto (generated)", l.depthRef.isEmpty()) { l.depthRef = ""; ws.touch(); ws.commit() }
@@ -381,6 +384,13 @@ private fun nearestIdx(c: FloatArray, x: Float, y: Float): Int { var b = 0; var 
 @Composable
 fun DepthTab(ws: Workspace) = NeedLayer(ws) { l ->
     val r = ws.rev; val pal = LocalPal.current
+    Title("AI depth (Depth Anything V2 Small)")
+    val ctx0 = androidx.compose.ui.platform.LocalContext.current
+    Toggle("Use AI depth for depth of field", Prefs.aiDepth) { Prefs.aiDepth = it; Prefs.save(); DepthAi.clearCache(); ws.touch() }
+    if (!DepthAi.available(ctx0)) Dim("AI depth model not bundled in this build - depth falls back to the classical estimator.")
+    Toggle("Show depth map in viewer", ws.depthView) { ws.depthView = it; ws.requestRender() }
+    Btn("Export depth map(s) – 16-bit PNG", { ws.exportDepth() }, Modifier.fillMaxWidth())
+    Dim("Images export one PNG, video exports a numbered PNG sequence (near = black, far = white) to Files → exports.")
     Title("Depth map")
     Dim("Generate a depth map for this layer (haze, ground-plane and sharpness cues, edge-aware). It becomes a hidden layer that Lens blur and Depth gaussian blur use as their depth source. Or import a depth image / EXR Z pass as a layer and pick it in the effect.")
     Btn("Generate depth map from this layer", { ws.makeDepthLayer() }, Modifier.fillMaxWidth(), primary = true)

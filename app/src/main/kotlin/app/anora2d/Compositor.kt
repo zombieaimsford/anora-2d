@@ -248,7 +248,15 @@ class Compositor(val ctx: Context, val p: Project) {
                 return ch
             }
         }
+        val ai = DepthAi.depthBuf(ctx, work, bw, bh, "${l.id}:$frame")
+        if (ai != 0L) return ai
         return Native.nDepthGen(work, floatArrayOf(1f, 0.6f, 0.3f, 0f, max(4f, bw / 120f)))
+    }
+    /** Depth of a layer's source picture (AI model, or classical fallback), as a 1-channel buffer.  Caller frees. */
+    fun depthOfLayer(l: Layer, frame: Int, scale: Float): Long {
+        val s = source(l, frame, scale) ?: return 0L
+        val ai = DepthAi.depthBuf(ctx, s.h, s.w, s.hh, "${l.id}:$frame")
+        return if (ai != 0L) ai else Native.nDepthGen(s.h, floatArrayOf(1f, 0.6f, 0.3f, 0f, max(4f, s.w / 120f)))
     }
     fun gradeParams(e: Effect, t: Float): FloatArray {
         val a = FloatArray(16 + 1024)

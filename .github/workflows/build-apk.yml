@@ -41,6 +41,21 @@ jobs:
           curl -fL --retry 3 -o app/src/main/assets/models/rvm_mobilenetv3_fp32.onnx https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx || { echo "Model download failed - the app will let you import a model manually"; rm -f app/src/main/assets/models/rvm_mobilenetv3_fp32.onnx; }
           ls -la app/src/main/assets/models || true
 
+      - name: Download depth model (Depth Anything V2 Small, Apache-2.0 only) + licence notice
+        run: |
+          mkdir -p app/src/main/assets/models
+          D=app/src/main/assets/models/depth_anything_v2_small.onnx
+          B=https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx
+          curl -fL --retry 3 -o "$D" "$B/model_quantized.onnx" || curl -fL --retry 3 -o "$D" "$B/model.onnx" || { echo "Depth model download failed - falling back to classical depth"; rm -f "$D"; }
+          {
+            echo "Depth Anything V2 Small (c) The Depth Anything Team, licensed under the Apache License 2.0."
+            echo "Only the Small variant is bundled; Base/Large/Giant are CC-BY-NC-4.0 and are NOT included."
+            echo "ONNX Runtime (c) Microsoft, MIT License. Robust Video Matting (c) Peter Lin, GPL-3.0 (downloaded model weights)."
+            echo; echo "----- Apache License 2.0 -----"
+            curl -fsL https://www.apache.org/licenses/LICENSE-2.0.txt || echo "See https://www.apache.org/licenses/LICENSE-2.0"
+          } > app/src/main/assets/THIRD_PARTY_NOTICES.txt
+          ls -la app/src/main/assets/models
+
       - name: Build release APK
         run: gradle :app:assembleRelease --no-daemon --stacktrace
 

@@ -24,6 +24,7 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
     var renderMs by mutableFloatStateOf(0f)
     var previewW by mutableIntStateOf(0)
     var previewH by mutableIntStateOf(0)
+    var depthView by mutableStateOf(false)                      // show the selected layer's depth map in the viewer
     var tool by mutableIntStateOf(0)                           // 0 none, 1 mask points, 2 tracker point, 3 roto FG, 4 roto BG
     var message by mutableStateOf<String?>(null)
     var busy by mutableStateOf<String?>(null)
@@ -90,7 +91,11 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
     private fun renderNow() {
         try {
             val f = frame.coerceIn(0, max(0, project.dur - 1)); val t0 = System.nanoTime()
-            val h = synchronized(lock) { comp.render(f, previewScale()) }
+            var h = synchronized(lock) { comp.render(f, previewScale()) }
+            if (depthView) layer?.let { l -> synchronized(lock) {
+                val d = comp.depthOfLayer(l, f, previewScale())
+                if (d != 0L) { val g = Native.nGrayView(d); Native.nFree(d); Native.nFree(h); h = g }
+            } }
             val w = Native.nWidth(h); val hh = Native.nHeight(h)
             bmpI = 1 - bmpI
             var b = bmps[bmpI]; if (b == null || b.width != w || b.height != hh) { b = Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888); bmps[bmpI] = b }
@@ -327,7 +332,7 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
                 synchronized(lock) {
                     val s = comp.source(l, frame, previewScale())
                     if (s != null) {
-                        val d = Native.nDepthGen(s.h, floatArrayOf(1f, 0.6f, 0.3f, 0f, max(4f, s.w / 120f))); val g = Native.nGrayView(d)
+                        val d = comp.depthOfLayer(l, frame, previewScale()); val g = Native.nGrayView(d)
                         val bmp = Bitmap.createBitmap(s.w, s.hh, Bitmap.Config.ARGB_8888); Native.nToBitmap(g, bmp, 0f)
                         path = File(Repo.media(ctx, project.id), "depth_${newId()}.png"); path!!.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
                         bmp.recycle(); Native.nFree(g); Native.nFree(d); sw = s.w; sh = s.hh
@@ -431,6 +436,32 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
             val out = File(Repo.exports(ctx), "${project.name.replace(Regex("[^A-Za-z0-9 _-]"), "_")}_${System.currentTimeMillis() / 1000}.mp4")
             val err = Exporter.encode(ctx, project, out, { cancelFlag }) { progress = it }
             withContext(Dispatchers.Main) { busy = null; if (err == null) { lastExport = out; toast("Export finished: ${out.name}") } else toast("Export failed: $err") }
+        }
+    }
+    /** Export the selected layer's depth map as lossless 16-bit grayscale PNG: one file for an image, a numbered sequence for video. 0 = near, 1 = far (65535). */
+    fun exportDepth() {
+        val l = layer ?: run { toast("Select a layer first"); return }
+        busy = "Exporting depth maps…"; progress = 0f; cancelFlag = false
+        scope.launch(Dispatchers.Default) {
+            val dir = File(Repo.exports(ctx), "${project.name.replace(Regex("[^A-Za-z0-9 _-]"), "_")}_depth16_${System.currentTimeMillis() / 1000}"); dir.mkdirs()
+            val frames = if (l.type == LT.VIDEO || l.type == LT.SEQ) (l.inF until l.outF).toList() else listOf(frame)
+            var err: String? = null
+            try {
+                DepthAi.clearCache()
+                for ((i, f) in frames.withIndex()) {
+                    if (cancelFlag) break
+                    synchronized(lock) {
+                        val s = comp.source(l, f, 1f)
+                        if (s != null) {
+                            val d = DepthAi.depthBuf(ctx, s.h, s.w, s.hh, "exp:${l.id}:$f", true).let { if (it != 0L) it else Native.nDepthGen(s.h, floatArrayOf(1f, 0.6f, 0.3f, 0f, max(4f, s.w / 120f))) }
+                            val v = Native.nGetChannel(d, 0); Native.nFree(d)
+                            Png16.write(File(dir, "depth_%05d.png".format(f)), s.w, s.hh, v)
+                        }
+                    }
+                    progress = (i + 1f) / frames.size
+                }
+            } catch (e: Throwable) { err = e.message ?: "error" }
+            withContext(Dispatchers.Main) { busy = null; toast(if (err != null) "Depth export failed: $err" else "Depth maps saved to ${dir.name} (Files → exports)") }
         }
     }
     fun exportSequence(exr: Boolean) {
