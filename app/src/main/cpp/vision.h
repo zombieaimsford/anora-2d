@@ -51,15 +51,53 @@ inline void normalizePct(std::vector<float>& v, float lo, float hi) {
 }
 
 // =================================================================== keyer
-// Corridor-Key-style matting without a neural net: per-pixel colour UNMIXING
-//   I = a*F + (1-a)*B       (B = locally estimated screen colour)
-// 1. screen colour estimated from the footage (or from the roto hint); a smooth local B(x) absorbs
-//    uneven lighting via normalised convolution;
-// 2. alpha from exposure-invariant chroma projection onto the screen axis;
-// 3. optional coarse alpha hint (roto) restricts the unknown band; guided filter snaps edges;
-// 4. true foreground colour recovered by solving the mixing equation, then despilled.
+// Corridor-Key-style matting without a neural net.  Physical model per pixel:   I = a*F + (1-a)*B
+//   B = locally estimated backdrop colour (screen), F = true (un-multiplied) foreground colour.
+// Stages (all classical, offline, no model files):
+//  1. backdrop: screen colour from the footage / roto hint / eyedropper; a smooth local B(x) absorbs uneven
+//     lighting (normalised convolution, 2 passes: the 2nd keeps only pixels that really look like screen).
+//     Plain non-green backdrops are detected automatically and sampled from the frame border (auto subject).
+//  2. seed alpha: exposure-invariant chroma projection onto the screen axis (or colour distance for plain backdrops).
+//  3. HAIR / FINE DETAIL: opaque-core foreground colour is propagated outward (multi-scale normalised convolution)
+//     and alpha is re-solved in the unknown band from the mixing line  a = (I-B).(Fe-B) / |Fe-B|^2 .  This is the
+//     known-background unmixing solve; unlike the chroma projection it is exact for dark or pale strands/motion blur.
+//  4. GLASS / WATER: transmittance estimate T = (I.B)/(B.B) (least-squares scale of the screen) gives alpha = 1-T for
+//     absorbing/refracting/reflective media that chroma keying reads as "screen".  Gated by local structure so smooth
+//     screen shadows and lighting residue are not keyed.  F then comes out as the tint + reflections (I-(1-a)B)/a.
+//  5. optional roto hint trimap, guided-filter edge snap, temporal prior, auto-subject clean-up (stray blobs/pin holes).
+//  6. true foreground colour = unmixed, with propagated Fe as the prior for low-alpha fringe pixels, then despilled.
 // P: [0]screen(0 auto,1 green,2 blue) [1]spillTol [2]clipBlack [3]clipWhite [4]despill [5]bandPx
 //    [6]refineR [7]refineEps [8]despeckle [9]view(0 comp,1 matte,2 fg)
+//    [10]eyedropper on [11..13] picked linear RGB
+// small connected blobs (specks / tracking dots) and tiny pin-holes are removed; thin strands are never touched
+inline void keyerCleanup(std::vector<float>& al, int w, int h, size_t minArea) {
+  size_t n = (size_t)w * h;
+  std::vector<int> lab(n, 0);
+  std::vector<size_t> stk, pix;
+  int cur = 0;
+  for (size_t s0 = 0; s0 < n; s0++) {
+    if (lab[s0]) continue;
+    bool val = al[s0] > 0.3f;
+    ++cur; stk.clear(); pix.clear(); stk.push_back(s0); lab[s0] = cur;
+    int x0 = w, x1 = 0, y0 = h, y1 = 0; bool border = false;
+    while (!stk.empty()) {
+      size_t i = stk.back(); stk.pop_back(); pix.push_back(i);
+      int x = (int)(i % w), y = (int)(i / w);
+      x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y);
+      if (x == 0 || y == 0 || x == w - 1 || y == h - 1) border = true;
+      auto push = [&](size_t j) { if (!lab[j] && (al[j] > 0.3f) == val) { lab[j] = cur; stk.push_back(j); } };
+      if (x > 0) push(i - 1);
+      if (x < w - 1) push(i + 1);
+      if (y > 0) push(i - w);
+      if (y < h - 1) push(i + w);
+    }
+    if (pix.size() >= minArea) continue;
+    int bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+    if (val) { if (std::min(bw, bh) >= 3) for (size_t i : pix) al[i] = 0.f; }      // compact speck; strands are thinner than 3px
+    else if (!border && std::min(bw, bh) >= 2) for (size_t i : pix) al[i] = 1.f;   // pin-hole enclosed by subject
+  }
+}
+
 inline void keyer(Buf& img, const Buf* hint, const float* P, const std::vector<float>* prior = nullptr, float tstr = 0.f) {
   int w = img.w, h = img.h;
   size_t n = (size_t)w * h;
@@ -73,49 +111,95 @@ inline void keyer(Buf& img, const Buf* hint, const float* P, const std::vector<f
   }
   auto dom = [](const float* c, int s) { return c[s] - std::max(c[(s + 1) % 3], c[(s + 2) % 3]); };
   int sc = (int)P[0];
+  bool backdrop = false;   // plain (non green/blue) backdrop -> automatic subject mode
   if (sc == 0) {
-    double dg = 0, db = 0;
-    for (size_t i = 0; i < n; i += 3) { dg += std::max(0.f, dom(&I[i * 3], 1)); db += std::max(0.f, dom(&I[i * 3], 2)); }
+    double dg = 0, db = 0; size_t strong = 0, cnt = 0;
+    for (size_t i = 0; i < n; i += 3) {
+      float g = std::max(0.f, dom(&I[i * 3], 1)), b = std::max(0.f, dom(&I[i * 3], 2));
+      dg += g; db += b; cnt++; if (std::max(g, b) > 0.12f) strong++;
+    }
     sc = dg >= db ? 1 : 2;
+    if (!hint && P[10] < 0.5f && strong < cnt * 0.03) backdrop = true;
   }
   // screen colour + weights
   std::vector<float> wgt(n, 0.f);
-  if (hint) {
+  float Sc[3] = {0.1f, 0.1f, 0.1f};
+  bool haveSc = false;
+  if (backdrop) {
+    int rw = std::max(2, std::min(w, h) / 40);
+    std::vector<float> ch[3];
+    for (int y = 0; y < h; y++)
+      for (int x = 0; x < w; x++)
+        if (x < rw || x >= w - rw || y < rw || y >= h - rw) for (int k = 0; k < 3; k++) ch[k].push_back(I[((size_t)y * w + x) * 3 + k]);
+    for (int k = 0; k < 3; k++) { auto m = ch[k].begin() + ch[k].size() / 2; std::nth_element(ch[k].begin(), m, ch[k].end()); Sc[k] = *m; }
+    haveSc = true;
+    float mS = (Sc[0] + Sc[1] + Sc[2]) / 3.f;
+    for (size_t i = 0; i < n; i++) {
+      float d = 0; for (int k = 0; k < 3; k++) { float t = I[i * 3 + k] - Sc[k]; d += t * t; }
+      wgt[i] = std::sqrt(d) / (mS + 0.05f) < 0.12f ? 1.f : 0.f;
+    }
+  } else if (hint) {
     for (size_t i = 0; i < n; i++) wgt[i] = hint->d[i] < 0.02f ? 1.f : 0.f;
   } else {
     int hist[256] = {0};
     for (size_t i = 0; i < n; i++) hist[(int)(clamp01(dom(&I[i * 3], sc)) * 255)]++;
     size_t acc = 0; int tb = 255;
     for (; tb > 0; tb--) { acc += hist[tb]; if (acc >= n / 10) break; }
-    float thr = std::max(0.02f, tb / 255.f);
+    float thr = std::max(0.02f, tb / 255.f) * 0.7f;
     for (size_t i = 0; i < n; i++) wgt[i] = dom(&I[i * 3], sc) >= thr ? 1.f : 0.f;
   }
-  double S[3] = {0, 0, 0}, sw = 0;
-  for (size_t i = 0; i < n; i++) if (wgt[i] > 0) { for (int k = 0; k < 3; k++) S[k] += I[i * 3 + k]; sw += 1; }
-  float Sc[3];
-  if (sw > 8) for (int k = 0; k < 3; k++) Sc[k] = (float)(S[k] / sw);
-  else { Sc[0] = Sc[1] = Sc[2] = 0.1f; Sc[sc] = 0.7f; }
+  if (!haveSc) {
+    double S[3] = {0, 0, 0}, sw = 0;
+    for (size_t i = 0; i < n; i++) if (wgt[i] > 0) { for (int k = 0; k < 3; k++) S[k] += I[i * 3 + k]; sw += 1; }
+    if (sw > 8) for (int k = 0; k < 3; k++) Sc[k] = (float)(S[k] / sw);
+    else { Sc[0] = Sc[1] = Sc[2] = 0.1f; Sc[sc] = 0.7f; }
+  }
   if (P[10] > 0.5f) {   // eyedropper: user-picked screen colour (linear RGB in P[11..13])
     Sc[0] = P[11]; Sc[1] = P[12]; Sc[2] = P[13];
     int bk = 0; float bd = -1e9f;
     for (int k = 0; k < 3; k++) { float d0 = dom(Sc, k); if (d0 > bd) { bd = d0; bk = k; } }
     sc = bk;
   }
-  // local screen estimate (normalised convolution)
-  std::vector<float> num(n * 4);
-  for (size_t i = 0; i < n; i++) {
-    for (int k = 0; k < 3; k++) num[i * 4 + k] = wgt[i] * I[i * 3 + k];
-    num[i * 4 + 3] = wgt[i];
-  }
-  gaussian(num.data(), w, h, 4, std::max(8.f, std::max(w, h) / 20.f));
+  float mSc = (Sc[0] + Sc[1] + Sc[2]) / 3.f;
+  bool neutral = std::sqrt((Sc[0] - mSc) * (Sc[0] - mSc) + (Sc[1] - mSc) * (Sc[1] - mSc) + (Sc[2] - mSc) * (Sc[2] - mSc)) < 0.03f;
+  // local screen estimate (normalised convolution), two passes
+  float gsig = std::max(8.f, std::max(w, h) / 20.f);
   std::vector<float> B(n * 3);
-  for (size_t i = 0; i < n; i++) {
-    float t = smooth(0.02f, 0.2f, num[i * 4 + 3]), dn = std::max(num[i * 4 + 3], 1e-6f);
-    for (int k = 0; k < 3; k++) B[i * 3 + k] = Sc[k] + (num[i * 4 + k] / dn - Sc[k]) * t;
+  auto estimateB = [&]() {
+    std::vector<float> num(n * 4);
+    for (size_t i = 0; i < n; i++) {
+      for (int k = 0; k < 3; k++) num[i * 4 + k] = wgt[i] * I[i * 3 + k];
+      num[i * 4 + 3] = wgt[i];
+    }
+    gaussian(num.data(), w, h, 4, gsig);
+    for (size_t i = 0; i < n; i++) {
+      float t = smooth(0.02f, 0.2f, num[i * 4 + 3]), dn = std::max(num[i * 4 + 3], 1e-6f);
+      for (int k = 0; k < 3; k++) B[i * 3 + k] = Sc[k] + (num[i * 4 + k] / dn - Sc[k]) * t;
+    }
+  };
+  auto noiseSig = [&]() {
+    double sa = 0, sn = 0;
+    for (size_t i = 0; i < n; i++) if (wgt[i] > 0) {
+      float d = 0, mB = 0; for (int k = 0; k < 3; k++) { float t = I[i * 3 + k] - B[i * 3 + k]; d += t * t; mB += B[i * 3 + k]; }
+      sa += std::sqrt(d) / (mB / 3.f + 0.05f); sn += 1;
+    }
+    return sn > 8 ? (float)(sa / sn) : 0.01f;
+  };
+  estimateB();
+  float sig = noiseSig();
+  if (!hint) {   // refine: keep only pixels that actually look like the local screen, then re-estimate (cleaner B at edges / in shadow)
+    float tight = std::max(0.07f, 4.f * sig);
+    for (size_t i = 0; i < n; i++) {
+      float d = 0, mB = 0; for (int k = 0; k < 3; k++) { float t = I[i * 3 + k] - B[i * 3 + k]; d += t * t; mB += B[i * 3 + k]; }
+      wgt[i] = std::sqrt(d) / (mB / 3.f + 0.05f) < tight ? 1.f : 0.f;
+    }
+    estimateB();
+    sig = noiseSig();
   }
-  // raw alpha from chroma projection
+  // seed alpha
   std::vector<float> al(n);
   float tol = P[1];
+  float t0 = std::max(0.05f, 3.f * sig + 0.03f);
   parallel_for(h, [&](int y0, int y1) {
     for (int y = y0; y < y1; y++)
       for (int x = 0; x < w; x++) {
@@ -124,7 +208,12 @@ inline void keyer(Buf& img, const Buf* hint, const float* P, const std::vector<f
         float mI = (c[0] + c[1] + c[2]) / 3.f, mB = (b[0] + b[1] + b[2]) / 3.f;
         float cb[3] = {b[0] - mB, b[1] - mB, b[2] - mB};
         float nB = std::sqrt(cb[0] * cb[0] + cb[1] * cb[1] + cb[2] * cb[2]);
-        if (nB < 1e-4f) { al[i] = 1; continue; }
+        if (neutral || nB < 1e-4f) {   // plain backdrop: colour distance
+          float d = 0; for (int k = 0; k < 3; k++) { float t = c[k] - b[k]; d += t * t; }
+          float a = clamp01((std::sqrt(d) / (mB + 0.05f) - t0) / 0.2f);
+          al[i] = clamp01((a - P[2]) / std::max(P[3] - P[2], 1e-3f));
+          continue;
+        }
         float s = ((c[0] - mI) * cb[0] + (c[1] - mI) * cb[1] + (c[2] - mI) * cb[2]) / nB;
         float sp = s / std::max(mI, 1e-3f), sB = nB / std::max(mB, 1e-3f);
         float a = 1.f - clamp01((sp - tol) / std::max(sB - tol, 1e-3f));
@@ -132,6 +221,80 @@ inline void keyer(Buf& img, const Buf* hint, const float* P, const std::vector<f
         al[i] = 1.f + (a - 1.f) * smooth(0.004f, 0.05f, mI);  // near-black pixels: trust "foreground"
       }
   });
+  // ---- hair / fine detail: propagate the opaque foreground colour, re-solve alpha on the mixing line
+  std::vector<float> Fe(n * 3, 0.f), nearW(n, 0.f);
+  {
+    float s1 = std::max(2.5f, std::max(w, h) / 400.f);
+    std::vector<float> n1(n * 4), n2;
+    for (size_t i = 0; i < n; i++) {
+      float c = smooth(0.9f, 0.99f, al[i]);
+      for (int k = 0; k < 3; k++) n1[i * 4 + k] = c * I[i * 3 + k];
+      n1[i * 4 + 3] = c;
+    }
+    n2 = n1;
+    gaussian(n1.data(), w, h, 4, s1);
+    gaussian(n2.data(), w, h, 4, s1 * 4.f);
+    parallel_for(h, [&](int y0, int y1) {
+      for (int y = y0; y < y1; y++)
+        for (int x = 0; x < w; x++) {
+          size_t i = (size_t)y * w + x;
+          float d1 = n1[i * 4 + 3], d2 = n2[i * 4 + 3];
+          float* f = &Fe[i * 3];
+          float nw;
+          if (d1 > 0.03f) { for (int k = 0; k < 3; k++) f[k] = n1[i * 4 + k] / d1; nw = smooth(0.03f, 0.15f, d1); }
+          else if (d2 > 0.004f) { for (int k = 0; k < 3; k++) f[k] = n2[i * 4 + k] / d2; nw = 0.7f * smooth(0.004f, 0.03f, d2); }
+          else { nearW[i] = 0.f; continue; }
+          nearW[i] = nw;
+          const float *c = &I[i * 3], *b = &B[i * 3];
+          float v[3], vv = 0, dv = 0, mB = (b[0] + b[1] + b[2]) / 3.f;
+          for (int k = 0; k < 3; k++) { v[k] = f[k] - b[k]; vv += v[k] * v[k]; dv += (c[k] - b[k]) * v[k]; }
+          float rel = std::sqrt(vv) / (mB + 0.05f);
+          float as = clamp01(dv / std::max(vv, 1e-6f));
+          float r2 = 0; for (int k = 0; k < 3; k++) { float t = c[k] - (as * f[k] + (1 - as) * b[k]); r2 += t * t; }
+          float rn = std::sqrt(r2) / (mB + 0.05f);
+          float conf = smooth(0.12f, 0.45f, rel) * (1.f - smooth(0.06f, 0.22f, rn)) * nw * (1.f - smooth(0.9f, 0.99f, al[i]));
+          al[i] += (as - al[i]) * conf;
+        }
+    });
+  }
+  // ---- glass / water: transmittance alpha.  A region is accepted only if its outline is a real optical edge
+  //      (sharp step in T); smooth screen shadows / lighting residue have soft outlines and are rejected.
+  {
+    float dz = std::min(0.12f, std::max(0.025f, 2.5f * sig + 0.02f));
+    std::vector<float> T1(n), aT(n);
+    for (size_t i = 0; i < n; i++) {
+      const float *c = &I[i * 3], *b = &B[i * 3];
+      float bb = b[0] * b[0] + b[1] * b[1] + b[2] * b[2], cb = c[0] * b[0] + c[1] * b[1] + c[2] * b[2];
+      T1[i] = clamp01(1.f - cb / std::max(bb, 1e-6f));
+      aT[i] = clamp01((T1[i] - dz) / (1.f - dz));
+    }
+    gaussian(aT.data(), w, h, 1, 0.8f);   // tame sensor noise before looking for edges
+    const float thr = 0.06f;
+    std::vector<int> lab(n, 0);
+    std::vector<size_t> stk, pix;
+    int cur = 0;
+    for (size_t s0 = 0; s0 < n; s0++) {
+      if (lab[s0] || aT[s0] <= thr) continue;
+      ++cur; stk.clear(); pix.clear(); stk.push_back(s0); lab[s0] = cur;
+      double step = 0; size_t nb = 0;
+      while (!stk.empty()) {
+        size_t i = stk.back(); stk.pop_back(); pix.push_back(i);
+        int x = (int)(i % w), y = (int)(i / w);
+        auto nbr = [&](bool ok, size_t j) {
+          if (!ok) return;
+          if (aT[j] > thr) { if (!lab[j]) { lab[j] = cur; stk.push_back(j); } }
+          else { step += std::max(0.f, aT[i] - aT[j]); nb++; }
+        };
+        nbr(x > 0, i - 1); nbr(x < w - 1, i + 1); nbr(y > 0, i - w); nbr(y < h - 1, i + w);
+        // 8-connected growth so diagonal strands stay one region (no edge sampling on diagonals)
+        auto dg = [&](bool ok, size_t j) { if (ok && aT[j] > thr && !lab[j]) { lab[j] = cur; stk.push_back(j); } };
+        dg(x > 0 && y > 0, i - w - 1); dg(x < w - 1 && y > 0, i - w + 1); dg(x > 0 && y < h - 1, i + w - 1); dg(x < w - 1 && y < h - 1, i + w + 1);
+      }
+      float g = nb ? (float)(step / nb) : 0.f;
+      float gate = (pix.size() >= 8) ? smooth(0.03f, 0.08f, g) : 0.f;
+      if (gate > 0) for (size_t i : pix) al[i] = std::max(al[i], gate * std::max(aT[i], T1[i] * smooth(thr, 3.f * thr, aT[i])) * 0.97f);
+    }
+  }
   // hint -> trimap
   if (hint) {
     std::vector<float> m(n);
@@ -149,6 +312,7 @@ inline void keyer(Buf& img, const Buf* hint, const float* P, const std::vector<f
   }
   if (prior && tstr > 0.f)   // temporal stabilisation: pull toward the motion-compensated previous matte where they agree
     for (size_t i = 0; i < n; i++) { float d0 = std::fabs(al[i] - (*prior)[i]); float k = tstr * (1.f - smooth(0.12f, 0.45f, d0)); al[i] += ((*prior)[i] - al[i]) * k; }
+  if (!hint) keyerCleanup(al, w, h, std::max<size_t>(24, n / 2500));   // auto subject: drop stray blobs, fill pin-holes
   int ds = (int)P[8];
   if (ds > 0) {
     std::vector<float> m(n);
@@ -156,7 +320,7 @@ inline void keyer(Buf& img, const Buf* hint, const float* P, const std::vector<f
     auto e = boxed(m, w, h, ds);
     for (size_t i = 0; i < n; i++) e[i] = e[i] > 0.999f ? 1.f : 0.f;
     auto d = boxed(e, w, h, ds + 3);
-    for (size_t i = 0; i < n; i++) if (d[i] < 0.001f) al[i] = 0.f;
+    for (size_t i = 0; i < n; i++) if (d[i] < 0.001f && al[i] < 0.25f) al[i] = 0.f;   // haze only; compact specks are handled by keyerCleanup, hair/glass survive
   }
   int view = (int)P[9];
   parallel_for(h, [&](int y0, int y1) {
@@ -167,12 +331,13 @@ inline void keyer(Buf& img, const Buf* hint, const float* P, const std::vector<f
         float* o = &img.d[i * 4];
         if (a < 1e-4f) { o[0] = o[1] = o[2] = o[3] = 0; if (view == 1) o[3] = 1; continue; }
         float F[3], t = smooth(0.02f, 0.25f, a);
+        float pw = nearW[i] * (1.f - smooth(0.08f, 0.45f, a));   // low alpha: lean on the propagated foreground colour (kills green fringe)
         for (int k = 0; k < 3; k++) {
           float un = std::max(0.f, (I[i * 3 + k] - (1 - a) * B[i * 3 + k]) / a);
           F[k] = I[i * 3 + k] + (un - I[i * 3 + k]) * t;
+          F[k] += (Fe[i * 3 + k] - F[k]) * pw;
         }
-        float ex = std::max(0.f, F[sc] - std::max(F[(sc + 1) % 3], F[(sc + 2) % 3]));
-        F[sc] -= P[4] * ex;
+        if (!neutral) { float ex = std::max(0.f, F[sc] - std::max(F[(sc + 1) % 3], F[(sc + 2) % 3])); F[sc] -= P[4] * ex; }
         if (view == 1) { o[0] = o[1] = o[2] = a; o[3] = 1; }
         else if (view == 2) { o[0] = F[0]; o[1] = F[1]; o[2] = F[2]; o[3] = 1; }
         else { float aa = a * a0[i]; o[0] = F[0] * aa; o[1] = F[1] * aa; o[2] = F[2] * aa; o[3] = aa; }

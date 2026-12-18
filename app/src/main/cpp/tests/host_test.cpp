@@ -39,6 +39,39 @@ int main() {
     CHECK(c > 0.95f && o < 0.05f, "keyer: disc opaque, screen transparent");
     float spill = b.px(80, 60)[1] - std::max(b.px(80, 60)[0], b.px(80, 60)[2]);
     CHECK(spill < 0.2f, "keyer: no green spill in subject"); }
+  // keyer: tinted glass (alpha 0.4 over green) is kept as translucent, soft screen shadow is not keyed
+  { int W = 200, H = 140; Buf b(W, H, 4); std::vector<float> P = {0, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 2, 0, 0, 0, 0, 0};
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { float* p = b.px(x, y);
+      float lm = 1.f + 0.1f * (x - W / 2.f) / W, sd = (x - 40.f) * (x - 40.f) + (y - 100.f) * (y - 100.f), sh = 1.f - 0.25f * std::exp(-sd / (2 * 30.f * 30.f));
+      float ex = (x - 130.f) / 40.f, ey = (y - 70.f) / 30.f; float ga = (ex * ex + ey * ey < 1.f) ? 0.4f : 0.f;
+      float Bc[3] = {0.02f * lm * sh, 0.65f * lm * sh, 0.05f * lm * sh}, G[3] = {0.02f, 0.045f, 0.08f};
+      for (int k = 0; k < 3; k++) p[k] = ga * G[k] + (1 - ga) * Bc[k]; p[3] = 1; }
+    keyer(b, nullptr, P.data());
+    float ag = b.px(130, 70)[3], as = b.px(40, 100)[3];
+    printf("      glass alpha=%.3f (true 0.40)  shadow alpha=%.3f (true 0)\n", ag, as);
+    CHECK(ag > 0.25f && ag < 0.55f, "keyer: glass keyed as translucent");
+    CHECK(as < 0.08f, "keyer: smooth screen shadow not keyed"); }
+  // keyer: thin dark strand over green screen survives (hair)
+  { int W = 160, H = 100; Buf b(W, H, 4); std::vector<float> P = {0, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 2, 0, 0, 0, 0, 0};
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { float* p = b.px(x, y); bool in = (x - 80) * (x - 80) + (y - 90) * (y - 90) < 30 * 30;
+      float cov = (std::fabs(x - 60.f - (90 - y) * 0.15f) < 0.9f && y < 60 && y > 20) ? 0.55f : 0.f;   // ~1px dark strand, 55% coverage
+      float F[3] = {0.05f, 0.03f, 0.02f}, Bc[3] = {0.02f, 0.65f, 0.05f};
+      for (int k = 0; k < 3; k++) p[k] = in ? dec(0.45f) : cov * F[k] + (1 - cov) * Bc[k]; p[3] = 1; }
+    keyer(b, nullptr, P.data());
+    double m = 0; int c = 0; for (int y = 25; y < 55; y++) for (int x = 0; x < W; x++) if (std::fabs(x - 60.f - (90 - y) * 0.15f) < 0.9f) { m += b.px(x, y)[3]; c++; }
+    m /= std::max(1, c); printf("      strand mean alpha=%.3f (true 0.55)\n", m);
+    CHECK(m > 0.3 && m < 0.8, "keyer: thin strand keyed with partial alpha"); }
+  // keyer: plain grey backdrop is detected automatically (auto subject)
+  { Buf b(160, 120, 4); std::vector<float> P = {0, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 2, 0, 0, 0, 0, 0};
+    for (int y = 0; y < 120; y++) for (int x = 0; x < 160; x++) { float* p = b.px(x, y); bool in = (x - 80) * (x - 80) + (y - 60) * (y - 60) < 30 * 30;
+      p[0] = in ? 0.6f : 0.25f; p[1] = in ? 0.15f : 0.25f; p[2] = in ? 0.1f : 0.25f; p[3] = 1; }
+    keyer(b, nullptr, P.data());
+    printf("      grey backdrop alpha centre=%.3f corner=%.3f\n", b.px(80, 60)[3], b.px(3, 3)[3]);
+    CHECK(b.px(80, 60)[3] > 0.95f && b.px(3, 3)[3] < 0.05f, "keyer: plain backdrop auto-detected, subject isolated"); }
+  // keyer: stray tracking dot on the screen is removed by auto subject clean-up
+  { Buf b = makeScene(160, 120); for (int y = 8; y < 12; y++) for (int x = 8; x < 12; x++) { float* p = b.px(x, y); p[0] = 0.7f; p[1] = 0.7f; p[2] = 0.7f; }
+    keyer(b, nullptr, std::vector<float>{0, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 2, 0, 0, 0, 0, 0}.data());
+    CHECK(b.px(9, 9)[3] < 0.05f && b.px(80, 60)[3] > 0.95f, "keyer: tracking dot removed, subject kept"); }
   // eyedropper: custom screen colour gives the same key
   { Buf b = makeScene(160, 120); std::vector<float> P = {0, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 2, 0, 1, 0.02f, 0.65f, 0.05f};
     keyer(b, nullptr, P.data()); CHECK(b.px(80, 60)[3] > 0.95f && b.px(3, 3)[3] < 0.05f, "keyer with picked screen colour"); }
