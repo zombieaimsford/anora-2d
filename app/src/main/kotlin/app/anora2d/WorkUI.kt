@@ -51,13 +51,9 @@ fun WorkScreen(ws: Workspace, onClose: () -> Unit) {
     var showFormat by remember { mutableStateOf(false) }
     var showFiles by remember { mutableStateOf(false) }
     var showView by remember { mutableStateOf(false) }
-    var tabId by remember { mutableStateOf("xform") }
-    var leftId by remember { mutableStateOf("media") }
-    var portraitId by remember { mutableStateOf("media") }
+    var tabId by remember { mutableStateOf("media") }
     val tabs = if (ws.mode == 0) EDIT_TABS else COMP_TABS
-    val rightTabs = tabs.filter { it.id != "media" && it.id != "layers" }
-    if (rightTabs.none { it.id == tabId }) tabId = rightTabs.first().id
-    if (tabs.none { it.id == portraitId }) portraitId = tabs.first().id
+    if (tabs.none { it.id == tabId }) tabId = tabs.first().id
     val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { ws.importUris(it) }
     val browse = { importer.launch(arrayOf("*/*")) }
 
@@ -65,8 +61,8 @@ fun WorkScreen(ws: Workspace, onClose: () -> Unit) {
         Column(Modifier.fillMaxSize().padding(horizontal = 6.dp, vertical = 4.dp)) {
             TopBar(ws, onClose, onExport = { showExport = true }, onView = { showView = true })
             Crossfade(targetState = landscape, animationSpec = tween(if (Prefs.animations) 260 else 0), modifier = Modifier.weight(1f).fillMaxWidth(), label = "orient") { ls ->
-                if (ls) LandscapeLayout(ws, rightTabs, tabId, { tabId = it }, leftId, { leftId = it }, browse, { showFormat = true })
-                else PortraitLayout(ws, tabs, portraitId, { portraitId = it }, browse, { showFormat = true })
+                if (ls) LandscapeLayout(ws, tabs, tabId, { tabId = it }, browse, { showFormat = true })
+                else PortraitLayout(ws, tabs, tabId, { tabId = it }, browse, { showFormat = true })
             }
         }
         ws.busy?.let { b ->
@@ -94,32 +90,24 @@ fun WorkScreen(ws: Workspace, onClose: () -> Unit) {
     if (showFiles) Dialog0(onDismiss = { showFiles = false }) { FilesScreen(onBack = { showFiles = false }, onPick = { ws.importUris(listOf(android.net.Uri.fromFile(it))); showFiles = false }) }
 }
 
-/** Three resizable panels: left (Media / Layers), centre (viewer + transport + timeline), right (inspector). All dividers drag. */
+/** Centre column: viewer, transport, timeline with a draggable divider; inspector dock on the right with its own divider. */
 @Composable
-fun LandscapeLayout(ws: Workspace, tabs: List<DockTab>, tabId: String, onTab: (String) -> Unit, leftId: String, onLeft: (String) -> Unit, onBrowse: () -> Unit, onFormat: () -> Unit) {
+fun LandscapeLayout(ws: Workspace, tabs: List<DockTab>, tabId: String, onTab: (String) -> Unit, onBrowse: () -> Unit, onFormat: () -> Unit) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val totalW = constraints.maxWidth.toFloat(); val totalH = constraints.maxHeight.toFloat()
         val dn = LocalDensity.current
         Row(Modifier.fillMaxSize()) {
-            Row(Modifier.width(with(dn) { (totalW * Prefs.leftFrac).toDp() }).fillMaxHeight()) {
-                Column(Modifier.fillMaxHeight().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    listOf(DockTab("media", "Media", Ic.Folder), DockTab("layers", "Layers", Ic.Layers)).forEach { t -> RailTab(t, leftId == t.id) { onLeft(t.id) } }
-                }
-                Spacer(Modifier.width(4.dp))
-                Glass(Modifier.weight(1f).fillMaxHeight(), corner = 12) { DockContent(ws, leftId, onBrowse, onFormat) }
-            }
-            Splitter(true, { d -> Prefs.leftFrac = (Prefs.leftFrac + d / totalW).coerceIn(0.14f, 0.4f) }, { Prefs.save() })
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 Viewer(ws, Modifier.weight(1f).fillMaxWidth())
                 Transport(ws)
                 Splitter(false, { d -> Prefs.tlFrac = (Prefs.tlFrac - d / totalH).coerceIn(0.14f, 0.6f) }, { Prefs.save() })
                 Timeline(ws, Modifier.height(with(dn) { (totalH * Prefs.tlFrac).toDp() }).fillMaxWidth())
             }
-            Splitter(true, { d -> Prefs.dockFrac = (Prefs.dockFrac - d / totalW).coerceIn(0.2f, 0.5f) }, { Prefs.save() })
+            Splitter(true, { d -> Prefs.dockFrac = (Prefs.dockFrac - d / totalW).coerceIn(0.24f, 0.62f) }, { Prefs.save() })
             Row(Modifier.width(with(dn) { (totalW * Prefs.dockFrac).toDp() }).fillMaxHeight()) {
                 Glass(Modifier.weight(1f).fillMaxHeight(), corner = 12) { DockContent(ws, tabId, onBrowse, onFormat) }
                 Spacer(Modifier.width(4.dp))
-                Column(Modifier.fillMaxHeight().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Column(Modifier.fillMaxHeight().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     tabs.forEach { t -> RailTab(t, tabId == t.id) { onTab(t.id) } }
                 }
             }
@@ -151,7 +139,7 @@ fun PortraitLayout(ws: Workspace, tabs: List<DockTab>, tabId: String, onTab: (St
 @Composable
 fun RailTab(t: DockTab, sel: Boolean, onClick: () -> Unit) {
     val p = LocalPal.current
-    Column(Modifier.width(64.dp).heightIn(min = 52.dp).background(if (sel) p.accent.copy(alpha = 0.18f) else Color.Transparent, RoundedCornerShape(10.dp)).pressable(onClick).padding(vertical = 8.dp),
+    Column(Modifier.width(60.dp).heightIn(min = 50.dp).background(if (sel) p.accent.copy(alpha = 0.18f) else Color.Transparent, RoundedCornerShape(10.dp)).pressable(onClick).padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
         Ico(t.ic, if (sel) p.accent else p.dim, 24.dp)
         Text(t.label, color = if (sel) p.accent else p.dim, fontSize = 10.5.sp, maxLines = 1)

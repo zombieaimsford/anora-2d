@@ -52,7 +52,7 @@ object Prefs {
     var theme by mutableIntStateOf(0)
     var fontScale by mutableFloatStateOf(1f)
     var uiScale by mutableFloatStateOf(1.1f)   // overall size of buttons, sliders and panels
-    var dockFrac by mutableFloatStateOf(0.3f) // landscape: width share of the inspector dock
+    var dockFrac by mutableFloatStateOf(0.36f) // landscape: width share of the inspector dock
     var dockFracP by mutableFloatStateOf(0.40f) // portrait: height share of the inspector dock
     var tlFrac by mutableFloatStateOf(0.26f)   // height share of the timeline
     var quality by mutableIntStateOf(0)        // 0 auto, 1 low, 2 medium, 3 high
@@ -72,17 +72,17 @@ object Prefs {
     fun init(ctx: Context) {
         sp = ctx.getSharedPreferences("anora", Context.MODE_PRIVATE)
         theme = sp.getInt("theme", 0).coerceIn(0, PALETTES.size - 1); fontScale = sp.getFloat("font", 1f); quality = sp.getInt("quality", 0); threads = sp.getInt("threads", 0)
-        uiScale = sp.getFloat("ui2", 1.1f); leftFrac = sp.getFloat("leftF", 0.22f); aiDepth = sp.getBoolean("aidepth", true); dockFrac = sp.getFloat("dockF2", 0.3f); dockFracP = sp.getFloat("dockFP", 0.40f); tlFrac = sp.getFloat("tlF", 0.26f)
+        uiScale = sp.getFloat("ui2", 1.1f); leftFrac = sp.getFloat("leftF", 0.22f); aiDepth = sp.getBoolean("aidepth", true); dockFrac = sp.getFloat("dockF", 0.36f); dockFracP = sp.getFloat("dockFP", 0.40f); tlFrac = sp.getFloat("tlF", 0.26f)
         cacheMb = sp.getInt("cache", 256); defCodec = sp.getString("codec", "avc") ?: "avc"; defBitrate = sp.getInt("br", 12); defFps = sp.getInt("fps", 30)
         animations = sp.getBoolean("anim", true); showScopes = sp.getBoolean("scopes", true); autosave = sp.getBoolean("autosave", true); exposure = sp.getFloat("exposure", 0f)
     }
     fun save() {
         sp.edit().putInt("theme", theme).putFloat("font", fontScale).putInt("quality", quality).putInt("threads", threads).putInt("cache", cacheMb)
-            .putFloat("ui2", uiScale).putFloat("leftF", leftFrac).putBoolean("aidepth", aiDepth).putFloat("dockF2", dockFrac).putFloat("dockFP", dockFracP).putFloat("tlF", tlFrac)
+            .putFloat("ui2", uiScale).putFloat("leftF", leftFrac).putBoolean("aidepth", aiDepth).putFloat("dockF", dockFrac).putFloat("dockFP", dockFracP).putFloat("tlF", tlFrac)
             .putString("codec", defCodec).putInt("br", defBitrate).putInt("fps", defFps).putBoolean("anim", animations).putBoolean("scopes", showScopes)
             .putBoolean("autosave", autosave).putFloat("exposure", exposure).apply()
     }
-    fun resetLayout() { leftFrac = 0.22f; dockFrac = 0.3f; dockFracP = 0.40f; tlFrac = 0.26f; save() }
+    fun resetLayout() { dockFrac = 0.36f; dockFracP = 0.40f; tlFrac = 0.26f; save() }
 }
 
 val LocalPal = staticCompositionLocalOf { PALETTES[0] }
