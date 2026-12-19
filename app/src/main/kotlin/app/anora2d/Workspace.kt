@@ -35,6 +35,8 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
     val bgStrokes = mutableStateListOf<Float>()
     val strokeDisp = mutableStateListOf<Float>()               // for drawing: x,y (project px), r (project px), isFg
     var activeMask by mutableIntStateOf(-1)
+    val popups = androidx.compose.runtime.mutableStateListOf<String>()   // floating colour windows: wheels, curves, scopes
+    var autoMatte by mutableStateOf(true)                       // rotobrush: matte after every stroke
     var scopeKind by mutableIntStateOf(1)
     var scopeBmp by mutableStateOf<ImageBitmap?>(null)
     var lastExport by mutableStateOf<File?>(null)
@@ -100,7 +102,7 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
             bmpI = 1 - bmpI
             var b = bmps[bmpI]; if (b == null || b.width != w || b.height != hh) { b = Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888); bmps[bmpI] = b }
             Native.nToBitmap(h, b!!, Prefs.exposure)
-            if (Prefs.showScopes && mode == 1 && (++scopeCounter % 2 == 0 || !playing)) {
+            if (Prefs.showScopes && (mode == 1 || "scopes" in popups) && (++scopeCounter % 2 == 0 || !playing)) {
                 val W = 256; val Hh = 128; val ints = IntArray(W * Hh); Native.nScope(h, scopeKind, ints, W, Hh)
                 scopeBmp = Bitmap.createBitmap(ints, W, Hh, Bitmap.Config.ARGB_8888).asImageBitmap()
             }
@@ -416,6 +418,13 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
                 withContext(Dispatchers.Main) { l.roto = true; touch(); commit() }
             } catch (e: Throwable) { withContext(Dispatchers.Main) { toast("AI matting failed: ${e.message}") } }
             finally { matter?.close(); busy = null }
+        }
+    }
+    fun installModel() {
+        busy = "Downloading AI model…"; progress = 0f; cancelFlag = false
+        scope.launch(Dispatchers.IO) {
+            try { Ai.download(ctx) { f -> progress = f }; withContext(Dispatchers.Main) { busy = null; toast("AI model installed") } }
+            catch (e: Exception) { withContext(Dispatchers.Main) { busy = null; toast("Download failed (${e.message}). Check your connection, or import a model file.") } }
         }
     }
     fun importModel(uri: Uri) {
