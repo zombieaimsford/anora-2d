@@ -85,6 +85,7 @@ fun AnimSlider(ws: Workspace, label: String, a: Anim, min: Float, max: Float, st
 fun TransformTab(ws: Workspace) = NeedLayer(ws) { l ->
     val r = ws.rev; val p = ws.project
     Title(l.name)
+    ParentPicker(ws, l)
     AnimSlider(ws, "Position X", l.px, -p.w.toFloat(), 2f * p.w); AnimSlider(ws, "Position Y", l.py, -p.h.toFloat(), 2f * p.h)
     AnimSlider(ws, "Scale X", l.sx, 0.02f, 6f); AnimSlider(ws, "Scale Y", l.sy, 0.02f, 6f)
     AnimSlider(ws, "Rotation (°)", l.rot, -360f, 360f); AnimSlider(ws, "Opacity", l.op, 0f, 1f)
@@ -100,7 +101,7 @@ fun TransformTab(ws: Workspace) = NeedLayer(ws) { l ->
 fun FxCard(title: String, open: Boolean, onToggle: () -> Unit, head: @Composable RowScope.() -> Unit = {}, body: @Composable ColumnScope.() -> Unit) {
     val p = LocalPal.current; val sh = RoundedCornerShape(7.dp)
     Column(Modifier.fillMaxWidth().animateContentSize().background(if (open) p.surface else Color.Transparent, sh).border(1.dp, Color.White.copy(alpha = if (open) 0.08f else 0.04f), sh)) {
-        Row(Modifier.fillMaxWidth().height(26.dp).pressable(onToggle).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Row(Modifier.fillMaxWidth().height(34.dp).pressable(onToggle).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             Ico(if (open) Ic.Down else Ic.Right, if (open) p.accent else p.dim, 12.dp)
             Text(title, color = if (open) p.text else p.dim, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             head()
@@ -163,15 +164,16 @@ fun EffectsTab(ws: Workspace) = NeedLayer(ws) { l ->
         if (uri != null && e != null) { try { val f = Media.copyIn(ctx, uri, Repo.media(ctx, ws.project.id), Media.displayName(ctx, uri)); e.ref = f.path; ws.touch(); ws.commit() } catch (x: Exception) { ws.toast("Could not read the LUT file") } }
     }
     FxCard("＋ Add effect", addOpen, { addOpen = !addOpen }) { FlowRow2 { Fx.list.forEach { d -> Chip(d.title, false) { ws.addEffect(d.type); addOpen = false } } } }
+    if (l.effects.isNotEmpty()) Dim("${l.effects.size} effect${if (l.effects.size == 1) "" else "s"} · ${l.effects.count { it.enabled }} active · tap ▸ to expand, 👁 hide, ✕ delete")
     l.effects.toList().forEachIndexed { idx, e ->
         val d = Fx.def(e.type)
         key(e) {
             var open by remember { mutableStateOf(false) }
             var wheel by remember { mutableStateOf(false) }
             FxCard(d.title, open, { open = !open }, head = {
-                if (e.type == "key") { Ico(Ic.Pipette, if (ws.tool == 5) pal.accent else pal.text, 15.dp, Modifier.pressable({ ws.tool = if (ws.tool == 5) 0 else 5; if (ws.tool == 5) open = true })); KeySwatch(e) }
-                Ico(if (e.enabled) Ic.Eye else Ic.EyeOff, if (e.enabled) pal.text else pal.dim, 14.dp, Modifier.pressable({ e.enabled = !e.enabled; ws.touch(); ws.commit() }))
-                Ico(Ic.Close, pal.dim, 13.dp, Modifier.pressable({ ws.edit { l.effects.remove(e) }; ws.commit() }))
+                if (e.type == "key") { KeySwatch(e); Ico(Ic.Pipette, if (ws.tool == 5) pal.accent else pal.text, 16.dp, Modifier.pressable({ ws.tool = if (ws.tool == 5) 0 else 5; if (ws.tool == 5) { open = true; ws.eyeX = 0.5f; ws.eyeY = 0.5f } }).padding(4.dp)) }
+                Ico(if (e.enabled) Ic.Eye else Ic.EyeOff, if (e.enabled) pal.text else pal.dim, 16.dp, Modifier.pressable({ e.enabled = !e.enabled; ws.touch(); ws.commit() }).padding(4.dp))
+                Ico(Ic.Close, Color(0xFFFF6B6B), 16.dp, Modifier.pressable({ ws.removeEffect(l, e) }).padding(4.dp))
             }) {
                 if (d.hint.isNotEmpty()) Dim(d.hint)
                 if (e.type == "gauss") { Dim("Blur type"); FlowRow2 { Fx.GAUSS_KINDS.forEachIndexed { i, n -> Chip(n, e.p("kind", 0f).roundToInt() == i) { e.params["kind"]!!.base = i.toFloat(); ws.touch(); ws.commit() } } } }
@@ -183,7 +185,7 @@ fun EffectsTab(ws: Workspace) = NeedLayer(ws) { l ->
                 }
                 if (e.type == "key") {
                     FlowRow2 {
-                        Btn(if (ws.tool == 5) "✓ Tap the screen colour…" else "Eyedropper", { ws.tool = if (ws.tool == 5) 0 else 5 }, primary = ws.tool == 5)
+                        Btn(if (ws.tool == 5) "✓ Eyedropper on – drag loupe" else "Eyedropper", { ws.tool = if (ws.tool == 5) 0 else 5; ws.eyeX = 0.5f; ws.eyeY = 0.5f }, primary = ws.tool == 5)
                         Btn("Auto colour", { e.params["custom"]!!.base = 0f; ws.touch(); ws.commit() }, enabled = e.p("custom", 0f) > 0.5f)
                         Btn("Remove object…", { ws.tool = 6 })
                     }
@@ -206,11 +208,13 @@ fun EffectsTab(ws: Workspace) = NeedLayer(ws) { l ->
 fun MasksTab(ws: Workspace) = NeedLayer(ws) { l ->
     val r = ws.rev; val pal = LocalPal.current
     FlowRow2 {
-        Btn("＋ Draw mask", { val m = Mask(); l.masks.add(m); ws.activeMask = l.masks.size - 1; ws.tool = 1; ws.touch() }, primary = true)
+        Btn("✒ Pen pad", { if (l.masks.getOrNull(ws.activeMask) == null) { l.masks.add(Mask()); ws.activeMask = l.masks.size - 1 }
+            val m = l.masks[ws.activeMask]; m.sync(); ws.penX = if (m.pts.size >= 2) m.pts[m.pts.size - 2] else 0.5f; ws.penY = if (m.pts.size >= 2) m.pts[m.pts.size - 1] else 0.5f; ws.penCurve = false; ws.tool = 7; ws.touch() }, primary = true)
+        Btn("＋ Tap points", { val m = Mask(); l.masks.add(m); ws.activeMask = l.masks.size - 1; ws.tool = 1; ws.touch() })
         Btn("▭ Rectangle", { val m = Mask(); m.pts = mutableListOf(0.2f, 0.2f, 0.8f, 0.2f, 0.8f, 0.8f, 0.2f, 0.8f); l.masks.add(m); ws.activeMask = l.masks.size - 1; ws.tool = 0; ws.touch(); ws.commit() })
         Btn("◯ Ellipse", { val m = Mask(); for (i in 0 until 32) { val a = i / 32f * 6.2831855f; m.pts.add(0.5f + 0.35f * cos(a)); m.pts.add(0.5f + 0.35f * sin(a)) }; l.masks.add(m); ws.activeMask = l.masks.size - 1; ws.tool = 0; ws.touch(); ws.commit() })
     }
-    if (ws.tool == 1) Btn("✓ Done placing points", { ws.tool = 0; ws.commit() }, primary = true)
+    if (ws.tool == 1 || ws.tool == 7) Btn("✓ Done placing points", { ws.tool = 0; ws.commit() }, primary = true)
     l.masks.forEachIndexed { i, m ->
         val act = ws.activeMask == i
         Glass(Modifier.fillMaxWidth().pressable({ ws.activeMask = i; ws.touch() }), corner = 22, glow = act) { Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -220,13 +224,31 @@ fun MasksTab(ws: Workspace) = NeedLayer(ws) { l ->
             }
             if (act) {
                 FlowRow2 { listOf("Add", "Subtract", "Intersect").forEachIndexed { k, n -> Chip(n, m.mode == k) { m.mode = k; ws.touch(); ws.commit() } }; Chip("Invert", m.invert) { m.invert = !m.invert; ws.touch(); ws.commit() }
-                    Btn("＋ points", { ws.tool = 1 }); Btn("Clear points", { m.pts.clear(); ws.touch(); ws.commit() }) }
+                    Btn("✒ Pen pad", { m.sync(); ws.penX = if (m.pts.size >= 2) m.pts[m.pts.size - 2] else 0.5f; ws.penY = if (m.pts.size >= 2) m.pts[m.pts.size - 1] else 0.5f; ws.tool = 7 }); Btn("＋ Tap points", { ws.tool = 1 }); Btn("Clear points", { m.clearPoints(); ws.touch(); ws.commit() }) }
                 LSlider("Feather (px)", m.feather, 0f, 200f, { m.feather = it; ws.touch() }, { ws.commit() })
                 AnimSlider(ws, "Move X", m.ox, -1f, 1f); AnimSlider(ws, "Move Y", m.oy, -1f, 1f); AnimSlider(ws, "Scale", m.scale, 0.05f, 4f); AnimSlider(ws, "Rotate (°)", m.rot, -360f, 360f)
             }
         } }
     }
-    Dim("Masks live on the layer, can be keyframed with the ◇ buttons, and combine in order.")
+    Dim("Pen pad: drag on the pad to move the cursor while you watch the picture, ＋ Add drops a point, ∿ Curve lets the pad bend the current point's tangent handles. Masks live on the layer, can be keyframed with the ◇ buttons, and combine in order.")
+}
+
+/** Parent dropdown: pick any other layer of the composition as this layer's parent (hierarchical, one parent can drive many layers). */
+@Composable
+fun ParentPicker(ws: Workspace, l: Layer) {
+    val pal = LocalPal.current; var open by remember { mutableStateOf(false) }
+    val cur = ws.project.layer(l.parent); val kids = ws.project.layers.count { it.parent == l.id }
+    Dim("Parent" + if (kids > 0) " · drives $kids layer${if (kids > 1) "s" else ""}" else "")
+    Box {
+        Btn((cur?.name ?: "None") + "  ▾", { open = true }, Modifier.fillMaxWidth())
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }, modifier = Modifier.background(pal.surface)) {
+            DropdownMenuItem(text = { Text("None (unparent)", color = pal.text, fontSize = 12.sp) }, onClick = { open = false; ws.setParent(l, "") })
+            ws.project.layers.asReversed().filter { it.id != l.id && !ws.comp.isDescendant(it, l) }.forEach { o ->
+                val d = ws.comp.depthOf(o)
+                DropdownMenuItem(text = { Text("  ".repeat(d) + (if (d > 0) "↳ " else "") + o.name, color = if (o.id == l.parent) pal.accent else pal.text, fontSize = 12.sp) }, onClick = { open = false; ws.setParent(l, o.id) })
+            }
+        }
+    }
 }
 
 @Composable

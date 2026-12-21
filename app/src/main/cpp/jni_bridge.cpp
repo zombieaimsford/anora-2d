@@ -22,7 +22,7 @@ static jfloatArray mkArr(JNIEnv* e, const std::vector<float>& v) {
 static std::string str(JNIEnv* e, jstring s) { const char* c = e->GetStringUTFChars(s, nullptr); std::string r = c; e->ReleaseStringUTFChars(s, c); return r; }
 static std::string g_err;
 
-FN(void, nSetThreads)(JNIEnv*, jclass, jint n) { g_threads = std::max(1, std::min(8, (int)n)); }
+FN(void, nSetThreads)(JNIEnv*, jclass, jint n) { g_threads = std::max(1, std::min(8, (int)n)); (void)pool(); }
 FN(jlong, nCreate)(JNIEnv*, jclass, jint w, jint h, jint c) { return H(new Buf(w, h, c)); }
 FN(void, nFree)(JNIEnv*, jclass, jlong h) { delete B(h); }
 FN(jlong, nClone)(JNIEnv*, jclass, jlong h) { return H(new Buf(*B(h))); }
@@ -162,7 +162,7 @@ FN(jlong, nMatteFromBitmap)(JNIEnv* e, jclass, jobject bmp) {
 FN(void, nEffect)(JNIEnv* e, jclass, jlong h, jint id, jfloatArray params, jlong aux) {
   FA p(e, params); Buf* b = B(h);
   switch (id) {
-    case 1: keyer(*b, aux ? B(aux) : nullptr, p.p); break;
+    case 1: { float P[16] = {0}; std::memcpy(P, p.p, sizeof(float) * std::min(p.n, 16)); keyer(*b, aux ? B(aux) : nullptr, P); break; }
     case 2: { int k = p.n > 1 ? (int)p.p[1] : 0;
       if (k <= 0) gaussian(b->d.data(), b->w, b->h, 4, p.p[0]);
       else if (k == 1) boxBlur(b->d.data(), b->w, b->h, 4, (int)std::lround(p.p[0]));
@@ -193,6 +193,23 @@ FN(jfloatArray, nTrack)(JNIEnv* e, jclass, jlong a, jlong b, jfloatArray pts, jf
     out[4 * i] = o[0]; out[4 * i + 1] = o[1]; out[4 * i + 2] = o[2]; out[4 * i + 3] = ok ? 1.f : 0.f; }
   return mkArr(e, out);
 }
+// Pyramids are built once per frame and reused (a track step used to rebuild four of them).
+FN(jlong, nPyrBuild)(JNIEnv*, jclass, jlong h, jint levels) { return reinterpret_cast<jlong>(new Pyr(buildPyr(*B(h), levels))); }
+FN(void, nPyrFree)(JNIEnv*, jclass, jlong p) { delete reinterpret_cast<Pyr*>(p); }
+FN(jfloatArray, nTrackPyr)(JNIEnv* e, jclass, jlong a, jlong b, jfloatArray pts, jfloatArray guess, jint win) {
+  FA p(e, pts), g(e, guess); int n = p.n / 2; const Pyr& pa = *reinterpret_cast<Pyr*>(a); const Pyr& pb = *reinterpret_cast<Pyr*>(b);
+  std::vector<float> out((size_t)n * 4);
+  parallel_each(n, [&](int i) { float o[3]; float gx = g.p ? g.p[2 * i] : p.p[2 * i], gy = g.p ? g.p[2 * i + 1] : p.p[2 * i + 1];
+    bool ok = lkTrack(pa, pb, p.p[2 * i], p.p[2 * i + 1], gx, gy, win, 30, o);
+    out[4 * i] = o[0]; out[4 * i + 1] = o[1]; out[4 * i + 2] = o[2]; out[4 * i + 3] = ok ? 1.f : 0.f; });
+  return mkArr(e, out);
+}
+// Snap a matte to the picture's edges (guided filter, O(1) per pixel).  Used to sharpen low-resolution AI mattes.
+FN(void, nGuide)(JNIEnv*, jclass, jlong img, jlong matte, jint r, jfloat eps) {
+  Buf* im = B(img); Buf* m = B(matte); if (im->w != m->w || im->h != m->h) return;
+  Gray g = toGray(*im); auto o = guided(g.d, m->d, im->w, im->h, std::max(1, (int)r), std::max(1e-6f, (float)eps));
+  for (size_t i = 0; i < o.size(); i++) m->d[i] = clamp01(o[i]);
+}
 FN(jfloatArray, nSimilarity)(JNIEnv* e, jclass, jfloatArray a, jfloatArray b) {
   FA pa(e, a), pb(e, b); float o[4]; similarity(pa.p, pb.p, std::min(pa.n, pb.n) / 2, o); return mkArr(e, std::vector<float>(o, o + 4));
 }
@@ -214,26 +231,35 @@ FN(jfloat, nBench)(JNIEnv*, jclass) {  // ms for a representative 640x360 worklo
   Buf b(640, 360, 4); for (size_t i = 0; i < b.d.size(); i++) b.d[i] = (float)((i * 2654435761u) % 1000) / 1000.f;
   auto t0 = clk::now(); gaussian(b.d.data(), b.w, b.h, 4, 12.f);
   float P[10] = {0, 0, 0, 0, 0, 0.5f, 0.5f, 1, 0, 0}; Buf o = lensDistort(b, P);
-  float key[14] = {1, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 0, 0, 0, 0, 0, 0}; keyer(o, nullptr, key);
+  float key[16] = {1, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 0, 0, 0, 0, 0, 0, 0.75f, 0.3f}; keyer(o, nullptr, key);
   return std::chrono::duration<float, std::milli>(clk::now() - t0).count();
 }
 
 // ---- keyer with temporal context, eyedropper sample, object select, LUTs, ML helpers
 FN(void, nKeyTemporal)(JNIEnv* e, jclass, jlong h, jlong hint, jfloatArray params, jlong prev, jlong prevHint, jfloat strength) {
   FA p(e, params); Buf* b = B(h); Buf* pv = B(prev);
+  float P[16] = {0}; std::memcpy(P, p.p, sizeof(float) * std::min(p.n, 16));
   std::vector<float> prior;
   if (pv->w == b->w && pv->h == b->h) {
-    Buf pc = *pv; float p2[14]; std::memcpy(p2, p.p, sizeof(p2)); p2[9] = 1;   // matte view of the previous frame
-    keyer(pc, prevHint ? B(prevHint) : nullptr, p2);
+    // The previous frame's matte only has to be a stable guide, so it is keyed at half resolution when the frame is large.
+    bool lo = b->w > 640;
+    Buf pc = lo ? down2(*pv) : *pv; float p2[16]; std::memcpy(p2, P, sizeof(p2)); p2[9] = 1;   // matte view of the previous frame
+    Buf ph; if (prevHint) ph = lo ? down2(*B(prevHint)) : *B(prevHint);
+    if (lo) { p2[5] = std::max(1.f, std::floor(P[5] * 0.5f)); p2[6] = std::floor(P[6] * 0.5f); p2[8] = std::floor(P[8] * 0.5f); }
+    keyer(pc, prevHint ? &ph : nullptr, p2);
     Buf flow = blockFlow(*b, *pv);                                           // where each current pixel was in the previous frame
     prior.resize(b->n());
-    for (int y = 0; y < b->h; y++) for (int x = 0; x < b->w; x++) {
-      const float* f = flow.px(x, y);
-      int sx = std::min(std::max((int)std::lround(x + f[0]), 0), b->w - 1), sy = std::min(std::max((int)std::lround(y + f[1]), 0), b->h - 1);
-      prior[(size_t)y * b->w + x] = pc.px(sx, sy)[0];
-    }
+    float sc = lo ? 0.5f : 1.f; int pw = pc.w, phh = pc.h;
+    parallel_for(b->h, [&](int y0, int y1) {
+      for (int y = y0; y < y1; y++) for (int x = 0; x < b->w; x++) {
+        const float* f = flow.px(x, y);
+        float sx = std::min(std::max(x + f[0], 0.f), (float)(b->w - 1)), sy = std::min(std::max(y + f[1], 0.f), (float)(b->h - 1));
+        float q[4]; sampleClamp(pc, sx * sc, sy * sc, q); (void)pw; (void)phh;
+        prior[(size_t)y * b->w + x] = q[0];
+      }
+    });
   }
-  keyer(*b, hint ? B(hint) : nullptr, p.p, prior.empty() ? nullptr : &prior, prior.empty() ? 0.f : strength);
+  keyer(*b, hint ? B(hint) : nullptr, P, prior.empty() ? nullptr : &prior, prior.empty() ? 0.f : strength);
 }
 FN(jfloatArray, nSample)(JNIEnv* e, jclass, jlong h, jfloat x, jfloat y, jint rad) {   // average un-premultiplied linear RGB around (x,y)
   Buf* b = B(h); double s[3] = {0, 0, 0}; int cnt = 0;

@@ -33,6 +33,10 @@ object Native {
     @JvmStatic external fun nDepthGen(h: Long, params: FloatArray): Long
     @JvmStatic external fun nGrayView(depth: Long): Long
     @JvmStatic external fun nTrack(a: Long, b: Long, pts: FloatArray, guess: FloatArray?, win: Int, levels: Int): FloatArray
+    @JvmStatic external fun nPyrBuild(h: Long, levels: Int): Long
+    @JvmStatic external fun nPyrFree(p: Long)
+    @JvmStatic external fun nTrackPyr(a: Long, b: Long, pts: FloatArray, guess: FloatArray?, win: Int): FloatArray
+    @JvmStatic external fun nGuide(img: Long, matte: Long, r: Int, eps: Float)
     @JvmStatic external fun nSimilarity(a: FloatArray, b: FloatArray): FloatArray
     @JvmStatic external fun nHomography(s: FloatArray, d: FloatArray): FloatArray
     @JvmStatic external fun nRotoSeg(h: Long, fg: FloatArray, bg: FloatArray, edge: Float, refine: Float): Long

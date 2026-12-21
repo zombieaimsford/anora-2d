@@ -5,14 +5,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <functional>
+#include <mutex>
 #include <thread>
 #include <vector>
 
 namespace an {
 
-inline int g_threads = 2;
+inline int g_threads = 4;
 
 struct Buf {
   int w = 0, h = 0, c = 4;
@@ -24,17 +27,69 @@ struct Buf {
   const float* px(int x, int y) const { return &d[((size_t)y * w + x) * c]; }
 };
 
-inline void parallel_for(int n, const std::function<void(int, int)>& f) {
-  int t = std::min(g_threads, std::max(1, n / 8));
-  if (t <= 1) { f(0, n); return; }
-  std::vector<std::thread> th;
-  int chunk = (n + t - 1) / t;
-  for (int i = 1; i < t; i++) {
-    int a = i * chunk, b = std::min(n, a + chunk);
-    if (a < b) th.emplace_back(f, a, b);
+// Persistent worker pool.  The previous implementation created and joined std::threads on every call (hundreds of times per
+// frame); thread start-up cost dominated small passes.  Workers live for the whole process; callers run chunk 0 themselves
+// and wait on a per-call latch, so several threads (render, tracker, roto) can submit work at the same time.  A call made from
+// inside a worker runs serially, so nesting can never deadlock.
+struct Pool {
+  std::mutex m;
+  std::condition_variable cv;
+  std::deque<std::function<void()>> q;
+  int workers = 0;
+  Pool() {
+    int hc = (int)std::thread::hardware_concurrency();
+    workers = std::max(1, std::min(hc, 8) - 1);
+    for (int i = 0; i < workers; i++) std::thread([this] { loop(); }).detach();
   }
+  static bool& inWorker() { static thread_local bool v = false; return v; }
+  void loop() {
+    inWorker() = true;
+    for (;;) {
+      std::function<void()> job;
+      {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait(lk, [&] { return !q.empty(); });
+        job = std::move(q.front());
+        q.pop_front();
+      }
+      job();
+    }
+  }
+};
+inline Pool& pool() { static Pool* p = new Pool();  // intentionally leaked: workers are detached
+  return *p; }
+
+inline void parallel_run(int n, int t, const std::function<void(int, int)>& f) {
+  if (t <= 1 || Pool::inWorker() || n <= 1) { f(0, n); return; }
+  Pool& p = pool();
+  t = std::min(t, p.workers + 1);
+  if (t <= 1) { f(0, n); return; }
+  int chunk = (n + t - 1) / t;
+  struct Latch { std::mutex m; std::condition_variable cv; int left = 0; } latch;
+  for (int i = 1; i < t; i++) if (i * chunk < n) latch.left++;
+  {
+    std::lock_guard<std::mutex> lk(p.m);
+    for (int i = 1; i < t; i++) {
+      int a = i * chunk, b = std::min(n, a + chunk);
+      if (a >= b) continue;
+      p.q.push_back([&f, &latch, a, b] {
+        f(a, b);
+        std::lock_guard<std::mutex> l2(latch.m);
+        if (--latch.left == 0) latch.cv.notify_all();
+      });
+    }
+  }
+  p.cv.notify_all();
   f(0, std::min(n, chunk));
-  for (auto& x : th) x.join();
+  std::unique_lock<std::mutex> lk(latch.m);
+  latch.cv.wait(lk, [&] { return latch.left == 0; });
+}
+inline void parallel_for(int n, const std::function<void(int, int)>& f) {
+  parallel_run(n, std::min(g_threads, std::max(1, n / 4)), f);
+}
+// Run fn(i) for i in [0,n) with every index concurrent (a few big independent jobs, e.g. tracked points).
+inline void parallel_each(int n, const std::function<void(int)>& fn) {
+  parallel_run(n, std::min(n, std::max(1, g_threads)), [&](int a, int b) { for (int i = a; i < b; i++) fn(i); });
 }
 
 inline float clamp01(float v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }

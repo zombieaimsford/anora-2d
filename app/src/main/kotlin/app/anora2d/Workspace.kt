@@ -35,6 +35,11 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
     val bgStrokes = mutableStateListOf<Float>()
     val strokeDisp = mutableStateListOf<Float>()               // for drawing: x,y (project px), r (project px), isFg
     var activeMask by mutableIntStateOf(-1)
+    // pen pad (Alight-Motion-style mask drawing): cursor in normalised layer space, driven by a trackpad area instead of the finger on the picture
+    var eyeX by mutableFloatStateOf(0.5f); var eyeY by mutableFloatStateOf(0.5f); var eyeFine by mutableStateOf(false)
+    var penX by mutableFloatStateOf(0.5f); var penY by mutableFloatStateOf(0.5f)
+    var penCurve by mutableStateOf(false)      // pad moves the current point's Bezier handles instead of the cursor
+    var penFine by mutableStateOf(false)       // fine mode: pad moves the cursor at a third of the speed
     val popups = androidx.compose.runtime.mutableStateListOf<String>()   // floating colour windows: wheels, curves, scopes
     var autoMatte by mutableStateOf(true)                       // rotobrush: matte after every stroke
     var scopeKind by mutableIntStateOf(1)
@@ -47,6 +52,9 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
     private val trigger = Channel<Unit>(Channel.CONFLATED)
     private val bmps = arrayOfNulls<Bitmap>(2); private var bmpI = 0
     private var scopeCounter = 0
+    @Volatile private var lastTouchNs = 0L
+    private var fullMs = 0f
+    private var renderErr = 0
 
     init {
         project.layers.firstOrNull()?.let { selected = it.id }
@@ -56,9 +64,10 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
     }
 
     val layer: Layer? get() = project.layer(selected)
-    fun touch() { rev++; requestRender() }
+    fun touch() { lastTouchNs = System.nanoTime(); rev++; requestRender() }
     fun requestRender() { trigger.trySend(Unit) }
-    fun <T> edit(block: () -> T): T { val r = synchronized(lock) { block() }; touch(); return r }
+    /** Edits never wait for the renderer: it works on snapshots of the layer / effect lists, so the UI thread is never blocked by a render. */
+    fun <T> edit(block: () -> T): T { val r = block(); touch(); return r }
     fun toast(s: String) { message = s }
 
     // ---------------------------------------------------------------- undo / redo / save
@@ -70,12 +79,10 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
         if (Prefs.autosave) scope.launch(Dispatchers.IO) { try { Repo.save(ctx, project) } catch (e: Exception) {} }
     }
     private fun restore(s: String) {
-        synchronized(lock) {
-            val q = Project.load(JSONObject(s))
-            project.name = q.name; project.w = q.w; project.h = q.h; project.fps = q.fps; project.dur = q.dur; project.codec = q.codec; project.bitrate = q.bitrate; project.bg = q.bg
-            project.layers.clear(); project.layers.addAll(q.layers); project.tracks.clear(); project.tracks.addAll(q.tracks)
-            comp.invalidate()
-        }
+        val q = Project.load(JSONObject(s))
+        project.name = q.name; project.w = q.w; project.h = q.h; project.fps = q.fps; project.dur = q.dur; project.codec = q.codec; project.bitrate = q.bitrate; project.bg = q.bg
+        project.layers.clear(); project.layers.addAll(q.layers); project.tracks.clear(); project.tracks.addAll(q.tracks)
+        comp.invalidate()
         if (layer == null) selected = project.layers.firstOrNull()?.id ?: ""
         touch()
     }
@@ -93,9 +100,13 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
     private fun renderNow() {
         try {
             val f = frame.coerceIn(0, max(0, project.dur - 1)); val t0 = System.nanoTime()
-            var h = synchronized(lock) { comp.render(f, previewScale()) }
+            // Draft quality: while the user is dragging a slider / handle and the full render is slow, show half resolution, then refine once idle.
+            val draft = !playing && fullMs > 70f && (t0 - lastTouchNs) < 220_000_000L
+            val sc = previewScale() * (if (draft) 0.5f else 1f)
+            if (draft) scope.launch { delay(260); if (System.nanoTime() - lastTouchNs >= 240_000_000L) requestRender() }
+            var h = synchronized(lock) { comp.render(f, sc) }
             if (depthView) layer?.let { l -> synchronized(lock) {
-                val d = comp.depthOfLayer(l, f, previewScale())
+                val d = comp.depthOfLayer(l, f, sc)
                 if (d != 0L) { val g = Native.nGrayView(d); Native.nFree(d); Native.nFree(h); h = g }
             } }
             val w = Native.nWidth(h); val hh = Native.nHeight(h)
@@ -108,7 +119,12 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
             }
             Native.nFree(h)
             previewW = w; previewH = hh; preview = b.asImageBitmap(); renderMs = (System.nanoTime() - t0) / 1e6f
-        } catch (e: Throwable) { message = "Render error: ${e.message}" }
+            if (!draft) fullMs = renderMs
+            renderErr = 0
+        } catch (e: Throwable) {
+            // an edit landing mid-render can briefly leave a list inconsistent: just render again; only report a persistent failure
+            if (++renderErr >= 3) { renderErr = 0; message = "Render error: ${e.message}" } else requestRender()
+        }
     }
 
     // ---------------------------------------------------------------- playback
@@ -134,7 +150,7 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
     }
     private fun place(len: Int): Int = if (mode == 0) project.layers.filter { it.type == LT.VIDEO || it.type == LT.IMAGE || it.type == LT.SEQ }.maxOfOrNull { it.outF } ?: 0 else frame
     private fun addLayer(l: Layer) {
-        synchronized(lock) { project.layers.add(l); if (l.outF > project.dur) project.dur = l.outF }
+        project.layers.add(l); if (l.outF > project.dur) project.dur = l.outF
         selected = l.id; touch(); commit()
     }
     fun addSolid(color: Int, name: String = "Solid") {
@@ -154,6 +170,44 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
     }
     fun addEffect(type: String) {
         val l = layer ?: return; edit { l.effects.add(Effect(type)) }; commit()
+    }
+    /** Deletes an effect together with everything it was responsible for, so the layer really goes back to how it looked without it. */
+    fun removeEffect(l: Layer, e: Effect) {
+        edit { l.effects.remove(e) }
+        if (e.type == "key" && l.effects.none { it.type == "key" } && l.roto) { l.roto = false; toast("Keyer removed. Its roto / AI matte is switched off too (Roto tab → Use matte brings it back).") }
+        if ((e.type == "lens" || e.type == "dgauss") && l.effects.none { it.type == "lens" || it.type == "dgauss" }) l.depthRef = ""
+
+        touch(); commit()
+    }
+    fun addNull() {
+        val l = Layer(newId()); l.name = "Null"; l.type = LT.NULL; l.natW = 200; l.natH = 200; l.ax.base = 100f; l.ay.base = 100f
+        l.px.base = project.w / 2f; l.py.base = project.h / 2f; l.inF = frame; l.outF = max(project.dur, frame + 90); addLayer(l)
+    }
+    /** Hierarchical parenting.  The layer keeps its current place on screen (like After Effects' parent pick-whip), and from then on
+     *  follows every move / rotation / scale of its parent.  Children can have children; one parent can drive any number of layers. */
+    fun setParent(l: Layer, pid: String, quiet: Boolean = false) {
+        val par = if (pid.isEmpty()) null else project.layer(pid)
+        if (pid.isNotEmpty() && (par == null || comp.isDescendant(par, l))) { toast("A layer can't be its own parent, or the child of one of its children"); return }
+        if (l.parent == pid) return
+        val t = frame.toFloat()
+        val animated = listOf(l.px, l.py, l.sx, l.sy, l.rot, l.ax, l.ay).any { it.animated() }
+        val world = if (animated) null else comp.worldNat(l, t, false)
+        l.parent = pid
+        if (world != null) {
+            val loc = M3.inv(comp.parentWorld(l, t))?.let { M3.mul(it, world) }
+            if (loc != null) {
+                val ap = M3.apply(loc, l.ax.base, l.ay.base)
+                l.px.base = ap[0]; l.py.base = ap[1]
+                l.sx.base = hypot(loc[0], loc[3]); l.sy.base = hypot(loc[1], loc[4]) * (if (loc[0] * loc[4] - loc[1] * loc[3] < 0f) -1f else 1f)
+                l.rot.base = Math.toDegrees(atan2(loc[3].toDouble(), loc[0].toDouble())).toFloat()
+            }
+        } else if (!quiet) toast("This layer's transform is keyframed, so it may jump when its parent changes.")
+        touch(); commit()
+    }
+    /** Pen pad: add the cursor position as a new point of the active mask. */
+    fun penAdd() {
+        val l = layer ?: return; val m = l.masks.getOrNull(activeMask) ?: return
+        m.addPoint(penX, penY); touch()
     }
 
     /** Copies picked files into the project and creates layers (several images with the same extension become a sequence). */
@@ -198,20 +252,21 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
         if (f <= l.inF || f >= l.outF) { toast("Move the playhead inside the clip to split"); return }
         val c = Layer.load(JSONObject(l.json().toString()).put("id", newId()))
         c.name = l.name; c.inF = f; c.srcStart = l.srcStart + ((f - l.inF) * l.speed).roundToInt()
-        synchronized(lock) { l.outF = f; project.layers.add(project.layers.indexOf(l) + 1, c) }
+        l.outF = f; project.layers.add(project.layers.indexOf(l) + 1, c)
         selected = c.id; touch(); commit()
     }
     fun duplicate() { val l = layer ?: return
         val c = Layer.load(JSONObject(l.json().toString()).put("id", newId())); c.name = l.name + " copy"
-        synchronized(lock) { project.layers.add(project.layers.indexOf(l) + 1, c) }; selected = c.id; touch(); commit() }
+        project.layers.add(project.layers.indexOf(l) + 1, c); selected = c.id; touch(); commit() }
     fun delete() { val l = layer ?: return
-        synchronized(lock) { project.layers.remove(l) }; selected = project.layers.lastOrNull()?.id ?: ""; touch(); commit() }
+        project.layers.filter { it.parent == l.id }.forEach { setParent(it, l.parent, true) }   // children keep their place and move up one level
+        project.layers.remove(l); selected = project.layers.lastOrNull()?.id ?: ""; touch(); commit() }
     fun trimIn() { val l = layer ?: return; if (frame >= l.outF) return
         l.srcStart += ((frame - l.inF) * l.speed).roundToInt(); l.inF = frame; touch(); commit() }
     fun trimOut() { val l = layer ?: return; if (frame <= l.inF) return; l.outF = frame; touch(); commit() }
     fun move(l: Layer, df: Int) { val d = max(df, -l.inF); l.inF += d; l.outF += d; if (l.outF > project.dur) project.dur = l.outF; touch() }
     fun reorder(up: Boolean) { val l = layer ?: return; val i = project.layers.indexOf(l); val j = if (up) i + 1 else i - 1
-        if (j < 0 || j >= project.layers.size) return; synchronized(lock) { project.layers.removeAt(i); project.layers.add(j, l) }; touch(); commit() }
+        if (j < 0 || j >= project.layers.size) return; project.layers.removeAt(i); project.layers.add(j, l); touch(); commit() }
     fun rippleClose() {   // close gaps between video clips (editor convenience)
         val clips = project.layers.filter { it.type == LT.VIDEO || it.type == LT.IMAGE || it.type == LT.SEQ }.sortedBy { it.inF }
         var t = 0; for (c in clips) { val len = c.outF - c.inF; c.inF = t; c.outF = t + len; t += len }
@@ -237,12 +292,12 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
                 val tr = Track(newId()); tr.name = "Track ${project.tracks.size + 1}"; tr.layerId = l.id; tr.startFrame = startF
                 tr.frames[startF] = startPts
                 var cur: FloatArray? = null; var refBuf: FloatArray? = null
-                var refSrc: Src? = null
+                var refSrc: Src? = null; var refPyr = 0L; var pyrA = 0L
                 synchronized(lock) {
                     val s0 = comp.source(l, startF, previewScale())
                     if (s0 != null) { refSrc = Src(Native.nClone(s0.h), s0.w, s0.hh)
                         val b = FloatArray(n * 2); for (i in 0 until n) { val q = projToBuf(l, startF, s0, startPts[2 * i], startPts[2 * i + 1]) ?: floatArrayOf(0f, 0f); b[2 * i] = q[0]; b[2 * i + 1] = q[1] }
-                        cur = b; refBuf = b.copyOf() }
+                        cur = b; refBuf = b.copyOf(); refPyr = Native.nPyrBuild(refSrc!!.h, 4); pyrA = Native.nPyrBuild(s0.h, 4) }
                 }
                 val step = if (forward) 1 else -1
                 var f = startF
@@ -252,11 +307,12 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
                     val rs = refSrc; val cb = cur; val rb = refBuf; if (rs == null || cb == null || rb == null) break
                     var ok = true
                     synchronized(lock) {
-                        val a = comp.source(l, f, previewScale()); val b = comp.source(l, nf, previewScale())
-                        if (a == null || b == null || a.w != rs.w || b.w != rs.w) { ok = false } else {
-                            val r1 = Native.nTrack(a.h, b.h, cb, null, 9, 4)
+                        val b = comp.source(l, nf, previewScale())
+                        if (b == null || b.w != rs.w || pyrA == 0L) { ok = false } else {
+                            val pyrB = Native.nPyrBuild(b.h, 4)
+                            val r1 = Native.nTrackPyr(pyrA, pyrB, cb, null, 9)
                             val g = FloatArray(n * 2) { i -> r1[(i / 2) * 4 + (i % 2)] }
-                            val r2 = Native.nTrack(rs.h, b.h, rb, g, 9, 3)       // drift correction against the first frame
+                            val r2 = Native.nTrackPyr(refPyr, pyrB, rb, g, 9)       // drift correction against the first frame
                             val next = FloatArray(n * 2); var good = 0
                             for (i in 0 until n) {
                                 val use2 = r2[4 * i + 3] > 0.5f && hypot(r2[4 * i] - r1[4 * i], r2[4 * i + 1] - r1[4 * i + 1]) < 3f
@@ -267,12 +323,13 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
                             val pr = FloatArray(n * 2)
                             for (i in 0 until n) { val q = M3.apply(comp.bufToProject(l, nf, b.w, b.hh, false), next[2 * i], next[2 * i + 1]); pr[2 * i] = q[0]; pr[2 * i + 1] = q[1] }
                             tr.frames[nf] = pr
+                            Native.nPyrFree(pyrA); pyrA = pyrB
                         }
                     }
                     if (!ok) { withContext(Dispatchers.Main) { toast("Track lost at frame $nf") }; break }
                     f = nf; progress = (k + 1f) / frames
                 }
-                refSrc?.let { Native.nFree(it.h) }
+                refSrc?.let { Native.nFree(it.h) }; if (pyrA != 0L) Native.nPyrFree(pyrA); if (refPyr != 0L) Native.nPyrFree(refPyr)
                 withContext(Dispatchers.Main) { synchronized(lock) { project.tracks.add(tr) }; pendingPts.clear(); touch(); commit(); toast("${tr.frames.size} frames tracked → ${tr.name}") }
             } finally { busy = null }
         }
@@ -345,7 +402,7 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
                     if (f != null) {
                         val d = Layer(newId()); d.name = "Depth of ${l.name}"; d.type = LT.IMAGE; d.src = f.path; d.natW = l.natW; d.natH = l.natH; d.visible = false
                         d.inF = l.inF; d.outF = l.outF; d.px.base = l.px.base; d.py.base = l.py.base; d.ax.base = l.ax.base; d.ay.base = l.ay.base; d.sx.base = l.sx.base; d.sy.base = l.sy.base
-                        synchronized(lock) { project.layers.add(project.layers.indexOf(l), d) }
+                        project.layers.add(project.layers.indexOf(l), d)
                         l.depthRef = d.id; touch(); commit(); toast("Depth layer created (hidden). Toggle its eye in Layers to inspect it.")
                     } else toast("Could not read this layer")
                 }
@@ -356,6 +413,7 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
     fun excludeClear() { val l = layer ?: return; Repo.roto(ctx, project.id).listFiles()?.filter { it.name.startsWith(l.id + "_x") }?.forEach { it.delete() }; touch(); commit() }
 
     /** Eyedropper: sample the screen colour from the layer's source at the tapped point. */
+    fun pickEye() = pickScreen(eyeX, eyeY, 1f, 1f)
     fun pickScreen(vx: Float, vy: Float, viewW: Float, viewH: Float) {
         val l = layer ?: return
         val pp = viewToProject(vx, vy, viewW, viewH)
@@ -405,11 +463,18 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
                     synchronized(lock) {
                         val s = comp.source(l, f, previewScale())
                         if (s != null) {
-                            val longSide = if (Prefs.tier >= 2) 512 else 384
+                            val longSide = if (Prefs.tier >= 2) 768 else 512     // the network sees far more hair detail at this size
                             val sc = min(1f, longSide.toFloat() / max(s.w, s.hh))
                             val mw = max(16, ((s.w * sc) / 16f).roundToInt() * 16); val mh = max(16, ((s.hh * sc) / 16f).roundToInt() * 16)
-                            val pha = matter.run(Native.nToPlanar(s.h, mw, mh), mw, mh)
+                            val ratio = (512f / max(mw, mh)).coerceIn(0.4f, 1f)
+                            val planar = Native.nToPlanar(s.h, mw, mh)
+                            SysMon.aiBegin()
+                            val pha = try {
+                                if (k == 0) repeat(2) { matter.run(planar, mw, mh, ratio) }   // the recurrent state needs a few passes to settle on the first frame
+                                matter.run(planar, mw, mh, ratio)
+                            } finally { SysMon.aiEnd() }
                             val m = Native.nMatteFromFloats(pha, mw, mh); val full = Native.nResizeMatte(m, s.w, s.hh)
+                            Native.nGuide(s.h, full, max(2, s.w / 220), 1e-3f)              // snap the soft low-res matte to the real picture edges
                             comp.saveRoto(l, f, full); Native.nFree(m); Native.nFree(full)
                         }
                     }

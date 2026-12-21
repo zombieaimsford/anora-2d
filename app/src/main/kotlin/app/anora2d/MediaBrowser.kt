@@ -15,6 +15,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridScope
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
 import androidx.compose.material3.Text
@@ -72,26 +77,17 @@ object DeviceMedia {
     }
 }
 
-private fun durText(ms: Long): String { val s = ms / 1000; return "%d:%02d".format(s / 60, s % 60) }
+private fun MediaItem.toEntry() = Entry(uri, name, kind, size, durMs, date, listOfNotNull(if (kind == LT.VIDEO) durText(durMs) else null, if (w > 0) "${w}×${h}" else null, sizeText(size), folder.ifEmpty { null }).joinToString(" · "))
 
-@Composable
-private fun Thumb(item: MediaItem) {
-    val ctx = LocalContext.current; val pal = LocalPal.current
-    val bmp by produceState<Bitmap?>(null, item.uri) {
-        value = withContext(Dispatchers.IO) {
-            try { if (Build.VERSION.SDK_INT >= 29) ctx.contentResolver.loadThumbnail(item.uri, android.util.Size(160, 160), null) else null } catch (e: Exception) { null }
-        }
-    }
-    Box(Modifier.size(46.dp).clip(RoundedCornerShape(7.dp)).background(pal.bg), contentAlignment = Alignment.Center) {
-        val b = bmp
-        if (b != null) Image(b.asImageBitmap(), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        else Ico(if (item.kind == LT.VIDEO) Ic.Video else Ic.Image, pal.dim, 20.dp)
-    }
+private fun LazyGridScope.section(title: String, list: List<Entry>, picked: List<Uri>, active: Uri?, onTap: (Entry) -> Unit) {
+    if (list.isEmpty()) return
+    item(span = { GridItemSpan(maxLineSpan) }, key = "h$title") { Dim("$title · ${list.size}", Modifier.padding(top = 4.dp, start = 2.dp)) }
+    gridItems(list, key = { it.uri.toString() }) { e -> EntryCell(e, e.uri in picked, e.uri == active) { onTap(e) } }
 }
 
 /**
- * Media explorer: search bar + filters over the phone's videos and pictures, the project's own files, and a system picker for any other file type.
- * Tap items to select them, then import.
+ * Media explorer: search + filters, real thumbnails (first frame of every video), videos and pictures kept in separate sections, sorting by date / name / size / type,
+ * and a resizable preview pane with its own timeline.  Tap a file to preview and select it, then import.
  */
 @Composable
 fun MediaPanel(ws: Workspace, onBrowse: () -> Unit, onImported: () -> Unit = {}) {
@@ -100,7 +96,9 @@ fun MediaPanel(ws: Workspace, onBrowse: () -> Unit, onImported: () -> Unit = {})
     var filter by remember { mutableIntStateOf(0) }   // 0 all, 1 video, 2 image, 3 project
     var granted by remember { mutableStateOf(DeviceMedia.granted(ctx)) }
     var tick by remember { mutableIntStateOf(0) }
+    var sort by remember { mutableStateOf(SortBy.DATE) }; var asc by remember { mutableStateOf(false) }
     val picked = remember { mutableStateListOf<Uri>() }
+    var active by remember { mutableStateOf<Entry?>(null) }
     val req = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted = DeviceMedia.granted(ctx); tick++ }
 
     val device by produceState<List<MediaItem>>(emptyList(), query, granted, tick) {
@@ -108,17 +106,23 @@ fun MediaPanel(ws: Workspace, onBrowse: () -> Unit, onImported: () -> Unit = {})
     }
     val projFiles = remember(query, tick, ws.rev) {
         val dirs = listOf(Repo.media(ctx, ws.project.id), Repo.exports(ctx))
-        dirs.flatMap { d -> (d.listFiles() ?: emptyArray()).filter { it.isFile } }.filter { it.name.contains(query.trim(), true) }.sortedByDescending { it.lastModified() }
+        dirs.flatMap { d -> (d.listFiles() ?: emptyArray()).filter { it.isFile } }.filter { it.name.contains(query.trim(), true) }.map { fileEntry(it) }
     }
-    val shown = device.filter { filter == 0 || (filter == 1 && it.kind == LT.VIDEO) || (filter == 2 && it.kind == LT.IMAGE) }
+    val entries = remember(device) { device.map { it.toEntry() } }
+    val vids = sortEntries(entries.filter { it.video }, sort, asc)
+    val imgs = sortEntries(entries.filter { it.image }, sort, asc)
+    val proj = sortEntries(projFiles, sort, asc)
+    val toggle: (Entry) -> Unit = { e -> active = e; if (e.uri in picked) picked.remove(e.uri) else picked.add(e.uri) }
 
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         SearchField(query, { query = it }, "Search videos, pictures, project files", Modifier.fillMaxWidth())
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             listOf("All", "Video", "Image", "Project").forEachIndexed { i, n -> Chip(n, filter == i) { filter = i } }
             Spacer(Modifier.weight(1f))
+            Chip("Preview", PreviewPrefs.show) { PreviewPrefs.show = !PreviewPrefs.show }
             Btn("All files…", { onBrowse(); onImported() })
         }
+        SortBar(sort, asc) { s, a -> sort = s; asc = a }
         if (picked.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             Btn("Import ${picked.size}", { ws.importUris(picked.toList()); picked.clear(); onImported() }, primary = true)
             Btn("Clear", { picked.clear() })
@@ -131,31 +135,13 @@ fun MediaPanel(ws: Workspace, onBrowse: () -> Unit, onImported: () -> Unit = {})
                 Dim("Or use the folder button to pick any file (including EXR, .cube and models) with the system picker.")
             }
         }
-        LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            if (filter != 3) items(shown, key = { it.uri.toString() }) { m ->
-                val sel = m.uri in picked
-                Row(Modifier.fillMaxWidth().background(if (sel) pal.accent.copy(alpha = 0.16f) else Color.Transparent, RoundedCornerShape(9.dp))
-                    .pressable({ if (sel) picked.remove(m.uri) else picked.add(m.uri) }).padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Thumb(m); Spacer(Modifier.width(9.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(m.name, color = pal.text, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-                        Dim(listOfNotNull(if (m.kind == LT.VIDEO) durText(m.durMs) else null, if (m.w > 0) "${m.w}×${m.h}" else null, sizeText(m.size), m.folder.ifEmpty { null }).joinToString(" · "))
-                    }
-                    if (sel) Ico(Ic.Check, pal.accent, 16.dp)
-                }
+        PreviewSplit(Modifier.weight(1f).fillMaxWidth(), top = {
+            LazyVerticalGrid(GridCells.Adaptive(92.dp), Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(5.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                if (filter == 0 || filter == 1) section("Videos", vids, picked, active?.uri, toggle)
+                if (filter == 0 || filter == 2) section("Pictures", imgs, picked, active?.uri, toggle)
+                if (filter == 0 || filter == 3) section("In this project / exports", proj, picked, active?.uri) { e -> if (e.kind >= 0) toggle(e) else ws.toast("${e.name}: not a video or picture") }
+                if (filter != 3 && granted && vids.isEmpty() && imgs.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) { Dim(if (query.isBlank()) "No videos or pictures found." else "Nothing matches “$query”.") }
             }
-            if (filter == 0 || filter == 3) {
-                if (projFiles.isNotEmpty()) item { Dim("In this project / exports", Modifier.padding(top = 6.dp)) }
-                items(projFiles, key = { "p" + it.path }) { f ->
-                    val k = Media.kind(f)
-                    Row(Modifier.fillMaxWidth().pressable({ if (k >= 0) { ws.importUris(listOf(Uri.fromFile(f))); onImported() } else ws.toast("${f.name}: not a video or picture") }).padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(46.dp).background(pal.bg, RoundedCornerShape(7.dp)), contentAlignment = Alignment.Center) { Ico(if (k == LT.VIDEO) Ic.Video else if (k == LT.IMAGE) Ic.Image else Ic.File, pal.dim, 20.dp) }
-                        Spacer(Modifier.width(9.dp))
-                        Column(Modifier.weight(1f)) { Text(f.name, color = pal.text, fontSize = 12.sp, maxLines = 1); Dim(sizeText(f.length()) + " · " + DateFormat.getDateInstance(DateFormat.SHORT).format(Date(f.lastModified()))) }
-                    }
-                }
-            }
-            if (filter != 3 && granted && shown.isEmpty()) item { Dim(if (query.isBlank()) "No videos or pictures found." else "Nothing matches “$query”.") }
-        }
+        }, bottom = { PreviewPane(active, active?.uri in picked) { active?.let { a -> if (a.uri in picked) picked.remove(a.uri) else picked.add(a.uri) } } })
     }
 }

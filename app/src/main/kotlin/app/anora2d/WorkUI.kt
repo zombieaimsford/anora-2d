@@ -23,6 +23,11 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.zIndex
@@ -62,7 +67,10 @@ fun WorkScreen(ws: Workspace, onClose: () -> Unit) {
                 FloatPanel("right", land, cw, ch) {
                     Column(Modifier.fillMaxSize()) {
                         val ttl = when (prop) { "xform" -> "Transform"; "fx" -> "Effects"; "masks" -> "Masks"; "colour" -> "Colour"; "track" -> "Track"; "roto" -> "Roto / Matte"; "depth" -> "Depth"; "timing" -> "Timing"; "scopes" -> "Scopes"; else -> "Project" }
-                        Text(ttl + (ws.layer?.let { " · " + it.name } ?: ""), color = pal.text, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (prop != "xform" && prop != "project") Box(Modifier.size(34.dp).pressable({ prop = if (ws.selected.isEmpty()) "project" else "xform" }), contentAlignment = Alignment.Center) { Text("‹", color = pal.accent, fontSize = 24.sp, fontWeight = FontWeight.Bold) }
+                            Text(ttl + (ws.layer?.let { " · " + it.name } ?: ""), color = pal.text, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp))
+                        }
                         Box(Modifier.weight(1f)) { RightContent(ws, prop) { showFormat = true } }
                     }
                 }
@@ -134,8 +142,9 @@ fun Dialog0(onDismiss: () -> Unit, content: @Composable () -> Unit) {
 @Composable
 fun ViewDialog(onDismiss: () -> Unit) {
     val pal = LocalPal.current
-    AlertDialog(onDismissRequest = onDismiss, containerColor = pal.surface, title = { Title("Interface size") },
+    AlertDialog(onDismissRequest = onDismiss, containerColor = pal.surface, title = { Title("View & interface") },
         text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Toggle("Show phone health monitor (RAM · CPU · battery · heat · AI · preview speed)", Prefs.showHud) { Prefs.showHud = it; Prefs.save() }
             LSlider("Everything (overall scale)", Prefs.uiScale, 0.3f, 1.4f, { Prefs.uiScale = (it * 20).roundToInt() / 20f }, { Prefs.save() }, 0.05f)
             LSlider("Buttons and icons", Prefs.btnScale, 0.4f, 1.6f, { Prefs.btnScale = (it * 20).roundToInt() / 20f }, { Prefs.save() }, 0.05f)
             LSlider("Text", Prefs.fontScale, 0.4f, 1.6f, { Prefs.fontScale = (it * 20).roundToInt() / 20f }, { Prefs.save() }, 0.05f)
@@ -158,6 +167,17 @@ fun Viewer(ws: Workspace, modifier: Modifier) {
         val w = minOf(maxWidth, maxHeight * ar); val h = w / ar
         var size by remember { mutableStateOf(IntSize(1, 1)) }
         val brush = 22f
+        val tilePx = with(LocalDensity.current) { 14.dp.toPx().roundToInt().coerceAtLeast(4) }
+        val checker = remember(tilePx) {
+            val bm = android.graphics.Bitmap.createBitmap(tilePx * 2, tilePx * 2, android.graphics.Bitmap.Config.ARGB_8888); val cv = android.graphics.Canvas(bm)
+            val a = android.graphics.Paint().apply { color = 0xFF242424.toInt() }; val b = android.graphics.Paint().apply { color = 0xFF303030.toInt() }
+            cv.drawRect(0f, 0f, tilePx.toFloat(), tilePx.toFloat(), a); cv.drawRect(tilePx.toFloat(), 0f, tilePx * 2f, tilePx.toFloat(), b)
+            cv.drawRect(0f, tilePx.toFloat(), tilePx.toFloat(), tilePx * 2f, b); cv.drawRect(tilePx.toFloat(), tilePx.toFloat(), tilePx * 2f, tilePx * 2f, a)
+            ShaderBrush(ImageShader(bm.asImageBitmap(), TileMode.Repeated, TileMode.Repeated))
+        }
+        if (ws.tool == 5) EyePad(ws, Modifier.zIndex(2f).align(Alignment.BottomStart).padding(6.dp))
+        if (ws.tool == 7) PenPad(ws, Modifier.zIndex(2f).align(Alignment.BottomStart).padding(6.dp))
+        if (Prefs.showHud) HudOverlay(ws, Modifier.zIndex(2f).align(Alignment.TopStart).padding(4.dp))
         // magnifier: tap = zoom mode on/off (pinch + drag to inspect), long-press = back to full view (stays on)
         Glass(Modifier.zIndex(1f).align(Alignment.BottomEnd).padding(6.dp), corner = 10) {
             Box(Modifier.size(34.dp).background(if (zoomOn) pal.accent.copy(alpha = 0.3f) else Color.Transparent, RoundedCornerShape(10.dp))
@@ -178,27 +198,28 @@ fun Viewer(ws: Workspace, modifier: Modifier) {
                 when (ws.tool) {
                     0 -> detectDragGestures(onDragEnd = { ws.commit() }) { _, d ->
                         val l = ws.layer
-                        if (l != null) { ws.setProp(l.px, l.px.at(ws.frame.toFloat()) + d.x / size.width * p.w); ws.setProp(l.py, l.py.at(ws.frame.toFloat()) + d.y / size.height * p.h) }
+                        if (l != null) {
+                            val t = ws.frame.toFloat(); var dx = d.x / size.width * p.w; var dy = d.y / size.height * p.h
+                            if (l.parent.isNotEmpty()) M3.inv(ws.comp.parentWorld(l, t))?.let { iv -> val lx = iv[0] * dx + iv[1] * dy; val ly = iv[3] * dx + iv[4] * dy; dx = lx; dy = ly }   // drag in screen space, store in parent space
+                            ws.setProp(l.px, l.px.at(t) + dx); ws.setProp(l.py, l.py.at(t) + dy)
+                        }
                     }
                     1 -> detectTapGestures { o ->
                         val l = ws.layer; val m = l?.masks?.getOrNull(ws.activeMask)
                         if (l != null && m != null && l.natW > 0) {
                             val inv = M3.inv(ws.comp.bufToProject(l, ws.frame, l.natW, l.natH, false))
-                            if (inv != null) { val q = M3.apply(inv, o.x / size.width * p.w, o.y / size.height * p.h); m.pts.add(q[0] / l.natW); m.pts.add(q[1] / l.natH); ws.touch() }
+                            if (inv != null) { val q = M3.apply(inv, o.x / size.width * p.w, o.y / size.height * p.h); m.addPoint(q[0] / l.natW, q[1] / l.natH); ws.touch() }
                         }
                     }
                     2 -> detectTapGestures { o -> ws.pendingPts.add(o.x / size.width * p.w); ws.pendingPts.add(o.y / size.height * p.h) }
-                    5 -> detectTapGestures { o -> ws.pickScreen(o.x, o.y, sw, sh) }
+                    5 -> detectDragGestures(onDragStart = { o -> ws.eyeX = (o.x / sw).coerceIn(0f, 1f); ws.eyeY = (o.y / sh).coerceIn(0f, 1f) }, onDragEnd = { ws.pickEye() }) { ch, _ -> ch.consume(); ws.eyeX = (ch.position.x / sw).coerceIn(0f, 1f); ws.eyeY = (ch.position.y / sh).coerceIn(0f, 1f) }
                     6 -> detectTapGestures { o -> ws.removeObjectAt(o.x, o.y, sw, sh) }
                     else -> detectDragGestures(onDragEnd = { if (ws.autoMatte) ws.rotoApply() }, onDragStart = { o -> ws.addStroke(ws.tool == 3, o.x, o.y, sw, sh, brush) }) { ch, _ -> ws.addStroke(ws.tool == 3, ch.position.x, ch.position.y, sw, sh, brush) }
                 }
             }) {
             Canvas(Modifier.fillMaxSize()) {
                 val rv = ws.rev; val fr = ws.frame
-                val cs = 14.dp.toPx(); var yy = 0f; var row = 0
-                while (yy < this.size.height) { var xx = 0f; var col = row % 2
-                    while (xx < this.size.width) { drawRect(if (col % 2 == 0) Color(0xFF242424) else Color(0xFF303030), Offset(xx, yy), Size(cs, cs)); xx += cs; col++ }
-                    yy += cs; row++ }
+                drawRect(checker)
                 ws.preview?.let { drawImage(it, dstSize = androidx.compose.ui.unit.IntSize(this.size.width.roundToInt(), this.size.height.roundToInt()), filterQuality = FilterQuality.Medium) }
                 val sx = this.size.width / p.w; val sy = this.size.height / p.h
                 val l = ws.layer
@@ -209,11 +230,44 @@ fun Viewer(ws: Workspace, modifier: Modifier) {
                     drawPath(path, pal.accent.copy(alpha = 0.8f), style = Stroke(1.5.dp.toPx()))
                     val mk = l.masks.getOrNull(ws.activeMask)
                     if (mk != null && mk.pts.size >= 2) {
-                        val pm = Path(); val n = mk.pts.size / 2
-                        for (i in 0 until n) { val q = M3.apply(m, mk.pts[2 * i] * l.natW, mk.pts[2 * i + 1] * l.natH); val X = q[0] * sx; val Y = q[1] * sy
-                            if (i == 0) pm.moveTo(X, Y) else pm.lineTo(X, Y); drawCircle(Color(0xFFFFD54F), 4.dp.toPx(), Offset(X, Y)) }
-                        if (n >= 3) pm.close(); drawPath(pm, Color(0xFFFFD54F), style = Stroke(1.5.dp.toPx()))
+                        mk.sync(); val gold = Color(0xFFFFD54F)
+                        val fl = mk.flatten(); val nf = fl.size / 2; val pm = Path()
+                        for (i in 0 until nf) { val q = M3.apply(m, fl[2 * i] * l.natW, fl[2 * i + 1] * l.natH); if (i == 0) pm.moveTo(q[0] * sx, q[1] * sy) else pm.lineTo(q[0] * sx, q[1] * sy) }
+                        if (nf >= 3) pm.close(); drawPath(pm, gold, style = Stroke(1.5.dp.toPx()))
+                        val n = mk.pts.size / 2
+                        fun scr(x: Float, y: Float): Offset { val q = M3.apply(m, x * l.natW, y * l.natH); return Offset(q[0] * sx, q[1] * sy) }
+                        for (i in 0 until n) {
+                            val c = scr(mk.pts[2 * i], mk.pts[2 * i + 1])
+                            for (hv in listOf(mk.hin, mk.hout)) if (hv[2 * i] != 0f || hv[2 * i + 1] != 0f) {   // tangent handles of curved points
+                                val hp = scr(mk.pts[2 * i] + hv[2 * i], mk.pts[2 * i + 1] + hv[2 * i + 1])
+                                drawLine(Color(0xFF00E5FF), c, hp, 1.2.dp.toPx()); drawCircle(Color(0xFF00E5FF), 3.5.dp.toPx(), hp)
+                            }
+                            drawCircle(if (i == n - 1 && ws.tool == 7) Color.White else gold, if (i == n - 1 && ws.tool == 7) 5.5.dp.toPx() else 4.dp.toPx(), c)
+                        }
+                        if (ws.tool == 7) {   // pen cursor + rubber band from the current point
+                            val cur = scr(ws.penX, ws.penY)
+                            if (n > 0) drawLine(Color(0x99FFD54F), scr(mk.pts[2 * n - 2], mk.pts[2 * n - 1]), cur, 1.2.dp.toPx())
+                            drawCircle(Color(0xFF00E5FF), 8.dp.toPx(), cur, style = Stroke(2.dp.toPx()))
+                            drawLine(Color(0xFF00E5FF), cur - Offset(13.dp.toPx(), 0f), cur + Offset(13.dp.toPx(), 0f), 1.dp.toPx()); drawLine(Color(0xFF00E5FF), cur - Offset(0f, 13.dp.toPx()), cur + Offset(0f, 13.dp.toPx()), 1.dp.toPx())
+                        }
                     }
+                }
+                if (ws.tool == 5) {   // magnifier loupe: zoomed crop of the preview + plus sign
+                    val c = Offset(ws.eyeX * this.size.width, ws.eyeY * this.size.height); val rad = 34.dp.toPx(); val pv = ws.preview
+                    val lc = Offset(c.x, (c.y - rad * 1.7f).let { if (it < rad) c.y + rad * 1.7f else it })
+                    if (pv != null) {
+                        val z = 6f; val sxp = pv.width / this.size.width; val syp = pv.height / this.size.height
+                        val cw2 = (2 * rad / z * sxp).roundToInt().coerceAtLeast(2); val ch2 = (2 * rad / z * syp).roundToInt().coerceAtLeast(2)
+                        val ox = (c.x * sxp - cw2 / 2f).roundToInt().coerceIn(0, max(0, pv.width - cw2)); val oy = (c.y * syp - ch2 / 2f).roundToInt().coerceIn(0, max(0, pv.height - ch2))
+                        clipPath(Path().apply { addOval(androidx.compose.ui.geometry.Rect(lc, rad)) }) {
+                            drawRect(Color.Black, lc - Offset(rad, rad), androidx.compose.ui.geometry.Size(2 * rad, 2 * rad))
+                            drawImage(pv, srcOffset = androidx.compose.ui.unit.IntOffset(ox, oy), srcSize = androidx.compose.ui.unit.IntSize(min(cw2, pv.width), min(ch2, pv.height)),
+                                dstOffset = androidx.compose.ui.unit.IntOffset((lc.x - rad).roundToInt(), (lc.y - rad).roundToInt()), dstSize = androidx.compose.ui.unit.IntSize((2 * rad).roundToInt(), (2 * rad).roundToInt()), filterQuality = FilterQuality.None)
+                        }
+                    }
+                    drawCircle(Color.White, rad, lc, style = Stroke(2.5.dp.toPx())); drawCircle(Color.Black, rad + 1.5.dp.toPx(), lc, style = Stroke(1.dp.toPx()))
+                    drawLine(Color.White, lc - Offset(9.dp.toPx(), 0f), lc + Offset(9.dp.toPx(), 0f), 2.dp.toPx()); drawLine(Color.White, lc - Offset(0f, 9.dp.toPx()), lc + Offset(0f, 9.dp.toPx()), 2.dp.toPx())
+                    drawLine(Color.White.copy(alpha = 0.7f), c, lc + Offset(0f, if (lc.y < c.y) rad else -rad), 1.dp.toPx()); drawCircle(Color.White, 4.dp.toPx(), c, style = Stroke(1.5.dp.toPx()))
                 }
                 var i = 0; while (i + 1 < ws.pendingPts.size) {   // tracker points
                     val o = Offset(ws.pendingPts[i] * sx, ws.pendingPts[i + 1] * sy)
@@ -225,7 +279,7 @@ fun Viewer(ws: Workspace, modifier: Modifier) {
             }
         }
             if (ws.tool != 0) Box(Modifier.align(Alignment.TopCenter).padding(6.dp)) {
-                Glass(corner = 12, glow = true) { Text(when (ws.tool) { 1 -> "Tap to add mask points"; 2 -> "Tap to place track points"; 3 -> "Paint over the subject"; 5 -> "Tap the green / blue screen to sample its colour"; 6 -> "Tap an object to key it out"; else -> "Paint over the background" },
+                Glass(corner = 12, glow = true) { Text(when (ws.tool) { 1 -> "Tap to add mask points"; 7 -> if (ws.penCurve) "Drag the pad to bend the current point" else "Drag the pad to move the cursor, then ＋ Add"; 2 -> "Tap to place track points"; 3 -> "Paint over the subject"; 5 -> "Drag the loupe (or the pad) onto the screen colour, then Pick"; 6 -> "Tap an object to key it out"; else -> "Paint over the background" },
                     color = pal.text, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) }
             }
         }
@@ -297,7 +351,8 @@ fun Timeline(ws: Workspace, modifier: Modifier) {
                             Row(Modifier.height(ROW_DP.dp).fillMaxWidth().background(if (sel) pal.accent.copy(alpha = 0.16f) else Color.Transparent).pressable({ ws.selected = l.id; ws.touch() }).padding(start = 3.dp, end = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
                                 Box(Modifier.size(22.dp).pressable({ l.visible = !l.visible; ws.touch(); ws.commit() }), contentAlignment = Alignment.Center) { Ico(if (l.visible) Ic.Eye else Ic.EyeOff, if (l.visible) pal.dim else pal.dim.copy(alpha = 0.4f), 14.dp) }
-                                Text(l.name, color = if (sel) pal.text else pal.dim, fontSize = 10.5.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                                val dep = ws.comp.depthOf(l)
+                                Text((if (dep > 0) " ".repeat(dep) + "↳" else "") + l.name, color = if (sel) pal.text else pal.dim, fontSize = 10.5.sp, maxLines = 1, modifier = Modifier.weight(1f))
                             }
                         }
                     }
@@ -440,4 +495,76 @@ fun FormatDialog(ws: Workspace, onDismiss: () -> Unit) {
             synchronized(ws.lock) { p.name = form.name; p.w = w; p.h = h; p.fps = form.fps.toFloat(); p.codec = form.codec; p.bitrate = (form.bitrate * 1_000_000).toInt(); ws.comp.invalidate() }
             ws.touch(); ws.commit(); onDismiss() }, primary = true) },
         dismissButton = { Btn("Cancel", onDismiss) })
+}
+
+// ============================================================ pen pad (mask drawing)
+/**
+ * Trackpad-style mask pen.  The finger drives a cursor on the picture from a pad that never covers it, so the point can be watched while it moves;
+ * "Add" drops a point at the cursor (a new point always starts from the current position), and "Curve" lets the same pad bend the
+ * current point's Bezier tangent handles.  "Fine" slows the cursor to a third for exact placement.
+ */
+@Composable
+fun PenPad(ws: Workspace, modifier: Modifier) {
+    val pal = LocalPal.current; val l = ws.layer ?: return; val m = l.masks.getOrNull(ws.activeMask) ?: return
+    val r = ws.rev
+    Glass(modifier, corner = 14, glow = true) {
+        Row(Modifier.padding(6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Bottom) {
+            Box(Modifier.size(130.dp).clip(RoundedCornerShape(10.dp)).background(pal.bg.copy(alpha = 0.8f)).border(1.dp, pal.accent.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                .pointerInput(Unit) {
+                    detectDragGestures(onDragEnd = { ws.commit() }) { ch, d ->
+                        ch.consume()
+                        val k = (if (ws.penFine) 0.33f else 1f) / size.width.toFloat(); val asp = l.natW.toFloat() / max(1, l.natH)
+                        val dx = d.x * k; val dy = d.y * k * asp           // the pad is square: pad pixels map to equal picture pixels both ways
+                        if (ws.penCurve) {
+                            m.sync(); val i = m.pts.size / 2 - 1
+                            if (i >= 0) { m.hout[2 * i] += dx; m.hout[2 * i + 1] += dy; m.hin[2 * i] = -m.hout[2 * i]; m.hin[2 * i + 1] = -m.hout[2 * i + 1]; ws.touch() }
+                        } else { ws.penX = (ws.penX + dx).coerceIn(-0.25f, 1.25f); ws.penY = (ws.penY + dy).coerceIn(-0.25f, 1.25f); ws.touch() }
+                    }
+                }, contentAlignment = Alignment.Center) {
+                Dim(if (ws.penCurve) "pad bends\nthe curve" else "drag here", Modifier.padding(4.dp))
+            }
+            Column(Modifier.width(96.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Btn("＋ Add point", { ws.penAdd() }, Modifier.fillMaxWidth(), primary = true)
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) { Chip("∿ Curve", ws.penCurve) { ws.penCurve = !ws.penCurve }; Chip("Fine", ws.penFine) { ws.penFine = !ws.penFine } }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Btn("↶", { m.removeLastPoint(); if (m.pts.size >= 2) { ws.penX = m.pts[m.pts.size - 2]; ws.penY = m.pts[m.pts.size - 1] }; ws.touch(); ws.commit() })
+                    Btn("✓ Done", { ws.tool = 0; ws.commit() })
+                }
+                Dim("${m.pts.size / 2} points")
+            }
+        }
+    }
+}
+
+@Composable
+fun EyePad(ws: Workspace, modifier: Modifier) {
+    val pal = LocalPal.current; val r = ws.rev
+    Glass(modifier, corner = 14, glow = true) {
+        Row(Modifier.padding(6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Bottom) {
+            Box(Modifier.size(130.dp).clip(RoundedCornerShape(10.dp)).background(pal.bg.copy(alpha = 0.8f)).border(1.dp, pal.accent.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                .pointerInput(Unit) { detectDragGestures { ch, d -> ch.consume(); val k = (if (ws.eyeFine) 0.25f else 1f) / size.width.toFloat()
+                    ws.eyeX = (ws.eyeX + d.x * k).coerceIn(0f, 1f); ws.eyeY = (ws.eyeY + d.y * k * ws.project.w / ws.project.h).coerceIn(0f, 1f) } }, contentAlignment = Alignment.Center) {
+                Dim("drag to\nmove loupe", Modifier.padding(4.dp))
+            }
+            Column(Modifier.width(96.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Btn("🔍 Pick", { ws.pickEye() }, Modifier.fillMaxWidth(), primary = true)
+                Chip("Fine", ws.eyeFine) { ws.eyeFine = !ws.eyeFine }
+                Btn("✕ Cancel", { ws.tool = 0 })
+            }
+        }
+    }
+}
+
+// ============================================================ phone health read-out
+@Composable
+fun HudOverlay(ws: Workspace, modifier: Modifier) {
+    val ctx = LocalContext.current
+    var snap by remember { mutableStateOf<SysMon.Snap?>(null) }
+    LaunchedEffect(Unit) { while (true) { snap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { SysMon.sample(ctx, ws.renderMs, ws.project.fps) }; delay(1000) } }
+    val sn = snap ?: return
+    val txt: AnnotatedString = buildAnnotatedString {
+        withStyle(SpanStyle(color = Color(sn.overall.argb), fontWeight = FontWeight.Bold)) { append("PHONE ${sn.overall.label}") }
+        sn.items.forEach { it -> append("\n"); withStyle(SpanStyle(color = Color(0xFFB0BEC5))) { append(it.name + " ") }; withStyle(SpanStyle(color = Color(it.level.argb))) { append(it.level.label) }; withStyle(SpanStyle(color = Color(0xFFB0BEC5))) { append(" " + it.text) } }
+    }
+    Text(txt, fontSize = 8.5.sp, lineHeight = 10.5.sp, modifier = modifier.background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 4.dp))
 }

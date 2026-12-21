@@ -6,7 +6,7 @@ import org.json.JSONObject
 import java.io.File
 import kotlin.math.abs
 
-object LT { const val SOLID = 0; const val IMAGE = 1; const val VIDEO = 2; const val SEQ = 3; const val TEXT = 4; const val SHAPE = 5; const val ADJ = 6 }
+object LT { const val SOLID = 0; const val IMAGE = 1; const val VIDEO = 2; const val SEQ = 3; const val TEXT = 4; const val SHAPE = 5; const val ADJ = 6; const val NULL = 7 }
 val BLEND_NAMES = listOf("Normal", "Add", "Multiply", "Screen", "Overlay", "Soft light", "Difference", "Darken", "Lighten")
 val EASE_NAMES = listOf("Hold", "Linear", "Ease in", "Ease out", "Smooth")
 
@@ -65,6 +65,7 @@ object Fx {
             ParamDef("tol", "Spill tolerance", 0f, 0.5f, 0.05f), ParamDef("cb", "Clip black", 0f, 1f, 0.05f), ParamDef("cw", "Clip white", 0f, 1f, 0.95f),
             ParamDef("despill", "Despill", 0f, 1f, 0.8f), ParamDef("band", "Edge band (px)", 1f, 60f, 12f, 1f),
             ParamDef("refine", "Edge refine radius", 0f, 32f, 4f, 1f), ParamDef("eps", "Refine softness", 0.0001f, 0.05f, 0.001f),
+            ParamDef("hair", "Hair / fine detail", 0f, 1f, 0.75f), ParamDef("mblur", "Motion-blur edge width", 0f, 1f, 0.3f),
             ParamDef("despeckle", "Despeckle", 0f, 12f, 2f, 1f), ParamDef("view", "View: 0 result, 1 matte, 2 foreground", 0f, 2f, 0f, 1f),
             ParamDef("temporal", "Temporal stability (uses previous frame)", 0f, 1f, 0.6f),
             ParamDef("custom", "custom", 0f, 1f, 0f, 1f), ParamDef("sr", "sr", 0f, 1f, 0.02f), ParamDef("sg", "sg", 0f, 1f, 0.65f), ParamDef("sb", "sb", 0f, 1f, 0.05f)),
@@ -124,14 +125,42 @@ class Effect(val type: String) {
 /** Polygon mask in layer space (normalised 0..1), with animatable transform. mode 0 add, 1 subtract, 2 intersect. */
 class Mask {
     var pts = mutableListOf<Float>()
+    /** Bezier tangent handles per point, as offsets (normalised, same space as pts).  0,0 = a sharp corner. */
+    var hin = mutableListOf<Float>(); var hout = mutableListOf<Float>()
     var feather = 0f; var invert = false; var mode = 0
+    fun sync() { while (hin.size < pts.size) hin.add(0f); while (hin.size > pts.size) hin.removeAt(hin.size - 1)
+        while (hout.size < pts.size) hout.add(0f); while (hout.size > pts.size) hout.removeAt(hout.size - 1) }
+    fun addPoint(x: Float, y: Float) { sync(); pts.add(x); pts.add(y); hin.add(0f); hin.add(0f); hout.add(0f); hout.add(0f) }
+    fun removeLastPoint() { sync(); if (pts.size >= 2) { repeat(2) { pts.removeAt(pts.size - 1); hin.removeAt(hin.size - 1); hout.removeAt(hout.size - 1) } } }
+    fun clearPoints() { pts.clear(); hin.clear(); hout.clear() }
+    fun curved() = hin.any { it != 0f } || hout.any { it != 0f }
+    /** Outline as a polygon (normalised): straight edges stay straight, handled edges are flattened cubic Beziers. */
+    fun flatten(): FloatArray {
+        sync(); val n = pts.size / 2
+        if (n < 2 || !curved()) return pts.toFloatArray()
+        val o = ArrayList<Float>()
+        for (i in 0 until n) {
+            val j = (i + 1) % n
+            val x0 = pts[2 * i]; val y0 = pts[2 * i + 1]; val x3 = pts[2 * j]; val y3 = pts[2 * j + 1]
+            val x1 = x0 + hout[2 * i]; val y1 = y0 + hout[2 * i + 1]; val x2 = x3 + hin[2 * j]; val y2 = y3 + hin[2 * j + 1]
+            val straight = hout[2 * i] == 0f && hout[2 * i + 1] == 0f && hin[2 * j] == 0f && hin[2 * j + 1] == 0f
+            o.add(x0); o.add(y0)
+            if (!straight) for (k in 1 until 16) { val t = k / 16f; val u = 1 - t
+                o.add(u * u * u * x0 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x3); o.add(u * u * u * y0 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y3) }
+        }
+        return o.toFloatArray()
+    }
     val ox = Anim(0f); val oy = Anim(0f); val scale = Anim(1f); val rot = Anim(0f)
     fun json(): JSONObject = JSONObject().put("pts", JSONArray().also { a -> pts.forEach { a.put(it.toDouble()) } })
+        .put("hi", JSONArray().also { a -> sync(); hin.forEach { a.put(it.toDouble()) } }).put("ho", JSONArray().also { a -> hout.forEach { a.put(it.toDouble()) } })
         .put("f", feather.toDouble()).put("inv", invert).put("mode", mode)
         .put("ox", ox.json()).put("oy", oy.json()).put("sc", scale.json()).put("rot", rot.json())
     companion object {
         fun load(o: JSONObject): Mask { val m = Mask()
             o.optJSONArray("pts")?.let { a -> for (i in 0 until a.length()) m.pts.add(a.getDouble(i).toFloat()) }
+            o.optJSONArray("hi")?.let { a -> for (i in 0 until a.length()) m.hin.add(a.getDouble(i).toFloat()) }
+            o.optJSONArray("ho")?.let { a -> for (i in 0 until a.length()) m.hout.add(a.getDouble(i).toFloat()) }
+            m.sync()
             m.feather = o.optDouble("f", 0.0).toFloat(); m.invert = o.optBoolean("inv"); m.mode = o.optInt("mode")
             o.optJSONObject("ox")?.let { m.ox.load(it) }; o.optJSONObject("oy")?.let { m.oy.load(it) }
             o.optJSONObject("sc")?.let { m.scale.load(it) }; o.optJSONObject("rot")?.let { m.rot.load(it) }
@@ -148,6 +177,7 @@ class Layer(val id: String) {
     var exrPass = "RGBA"; var depthRef = ""
     var linkTrack = ""; var linkMode = 0       // 0 match-move, 1 stabilise
     var roto = false
+    var parent = ""                          // id of the parent layer (hierarchical parenting); transforms are relative to it
     val px = Anim(0f); val py = Anim(0f); val sx = Anim(1f); val sy = Anim(1f); val rot = Anim(0f); val op = Anim(1f)
     val ax = Anim(0f); val ay = Anim(0f)
     val effects = mutableListOf<Effect>(); val masks = mutableListOf<Mask>()
@@ -155,7 +185,7 @@ class Layer(val id: String) {
     fun json(): JSONObject = JSONObject().put("id", id).put("name", name).put("type", type).put("src", src).put("color", color)
         .put("text", text).put("shape", shape).put("in", inF).put("out", outF).put("ss", srcStart).put("speed", speed.toDouble())
         .put("blend", blend).put("vis", visible).put("mb", motionBlur).put("shut", shutter.toDouble()).put("nw", natW).put("nh", natH)
-        .put("pass", exrPass).put("dref", depthRef).put("lt", linkTrack).put("lm", linkMode).put("roto", roto)
+        .put("par", parent).put("pass", exrPass).put("dref", depthRef).put("lt", linkTrack).put("lm", linkMode).put("roto", roto)
         .put("a", JSONObject().also { o -> anims.forEach { (k, v) -> o.put(k, v.json()) } })
         .put("fx", JSONArray().also { a -> effects.forEach { a.put(it.json()) } })
         .put("masks", JSONArray().also { a -> masks.forEach { a.put(it.json()) } })
@@ -165,7 +195,7 @@ class Layer(val id: String) {
             l.text = o.optString("text", "Text"); l.shape = o.optInt("shape"); l.inF = o.optInt("in"); l.outF = o.optInt("out", 150)
             l.srcStart = o.optInt("ss"); l.speed = o.optDouble("speed", 1.0).toFloat(); l.blend = o.optInt("blend"); l.visible = o.optBoolean("vis", true)
             l.motionBlur = o.optBoolean("mb"); l.shutter = o.optDouble("shut", 0.5).toFloat(); l.natW = o.optInt("nw"); l.natH = o.optInt("nh")
-            l.exrPass = o.optString("pass", "RGBA"); l.depthRef = o.optString("dref"); l.linkTrack = o.optString("lt"); l.linkMode = o.optInt("lm"); l.roto = o.optBoolean("roto")
+            l.exrPass = o.optString("pass", "RGBA"); l.depthRef = o.optString("dref"); l.linkTrack = o.optString("lt"); l.linkMode = o.optInt("lm"); l.roto = o.optBoolean("roto"); l.parent = o.optString("par")
             o.optJSONObject("a")?.let { a -> l.anims.forEach { (k, v) -> a.optJSONObject(k)?.let { v.load(it) } } }
             o.optJSONArray("fx")?.let { a -> for (i in 0 until a.length()) Effect.load(a.getJSONObject(i))?.let { l.effects.add(it) } }
             o.optJSONArray("masks")?.let { a -> for (i in 0 until a.length()) l.masks.add(Mask.load(a.getJSONObject(i))) }

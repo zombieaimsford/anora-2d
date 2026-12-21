@@ -27,6 +27,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
 import java.io.File
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 
 /**
@@ -158,6 +160,7 @@ private fun ToolsList(ws: Workspace, onProp: (String) -> Unit) {
     NavRow("Ellipse", Ic.Shape, false) { ws.addShape(true) }
     NavRow("Solid colour", Ic.Layers, false) { ws.addSolid(0xFF1B2030.toInt()) }
     NavRow("Adjustment layer", Ic.Sliders, false) { ws.addAdjustment() }
+    NavRow("Null object (parent)", Ic.Plus, false) { ws.addNull() }
     text?.let { t0 -> var t by remember { mutableStateOf(t0) }
         AlertDialog(onDismissRequest = { text = null }, containerColor = p.surface, title = { Title("Text") }, text = { OutlinedTextField(t, { t = it }, modifier = Modifier.fillMaxWidth()) },
             confirmButton = { Btn("Add", { ws.addText(t); text = null }, primary = true) }, dismissButton = { Btn("Cancel", { text = null }) }) }
@@ -182,24 +185,32 @@ fun ImportModal(ws: Workspace, onBrowse: () -> Unit, onDismiss: () -> Unit) {
     }
 }
 
-/** Folder-by-folder explorer of the phone's storage (needs "all files" access) with search; select any files and import them. */
+/** Folder-by-folder explorer of the phone's storage (needs "all files" access): search, sort by date / name / size / type, thumbnails, videos and pictures separated, resizable preview. */
 @Composable
 fun StorageBrowser(ws: Workspace, onImported: () -> Unit) {
     val ctx = LocalContext.current; val p = LocalPal.current
     val root = remember { android.os.Environment.getExternalStorageDirectory() }
     var dir by remember { mutableStateOf(root) }; var q by remember { mutableStateOf("") }; var tick by remember { mutableIntStateOf(0) }
+    var sort by remember { mutableStateOf(SortBy.DATE) }; var asc by remember { mutableStateOf(false) }
     val picked = remember { mutableStateListOf<File>() }
+    var active by remember { mutableStateOf<Entry?>(null) }
     fun access() = if (android.os.Build.VERSION.SDK_INT >= 30) android.os.Environment.isExternalStorageManager() else DeviceMedia.granted(ctx)
     var ok by remember { mutableStateOf(access()) }
     val settings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { ok = access(); tick++ }
     val perm = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { ok = access(); tick++ }
-    val items = remember(dir, q, tick, ok) { (dir.listFiles() ?: emptyArray()).filter { !it.name.startsWith(".") && it.name.contains(q.trim(), true) }.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) }
+    val all = remember(dir, q, tick, ok) { (dir.listFiles() ?: emptyArray()).filter { !it.name.startsWith(".") && it.name.contains(q.trim(), true) } }
+    val folders = remember(all, sort, asc) { val l = all.filter { it.isDirectory }; val s = if (sort == SortBy.DATE) l.sortedBy { it.lastModified() } else l.sortedBy { it.name.lowercase() }; if ((sort == SortBy.DATE || sort == SortBy.NAME) && !asc) s.reversed() else s }
+    val files = remember(all, sort, asc) { sortEntries(all.filter { it.isFile }.map { fileEntry(it) }, sort, asc) }
+    val vids = files.filter { it.video }; val imgs = files.filter { it.image }; val others = files.filter { it.kind < 0 }
+    fun fileOf(e: Entry) = File(e.uri.path ?: "")
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         SearchField(q, { q = it }, "Search in this folder", Modifier.fillMaxWidth())
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             IconBtn(Ic.Up, { dir.parentFile?.takeIf { dir != root }?.let { dir = it; q = "" } }, enabled = dir != root, size = 26, iconSize = 15)
             Text(dir.path.removePrefix(root.path).ifEmpty { "/" }.let { "Internal storage$it" }, color = p.dim, fontSize = 10.sp, maxLines = 1, modifier = Modifier.weight(1f))
+            Chip("Preview", PreviewPrefs.show) { PreviewPrefs.show = !PreviewPrefs.show }
         }
+        SortBar(sort, asc) { s, a -> sort = s; asc = a }
         if (picked.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             Btn("Import ${picked.size}", { ws.importUris(picked.map { android.net.Uri.fromFile(it) }); picked.clear(); onImported() }, primary = true); Btn("Clear", { picked.clear() })
         }
@@ -209,17 +220,34 @@ fun StorageBrowser(ws: Workspace, onImported: () -> Unit) {
                 if (android.os.Build.VERSION.SDK_INT >= 30) settings.launch(android.content.Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, android.net.Uri.parse("package:" + ctx.packageName)))
                 else perm.launch(DeviceMedia.permissions()) }, primary = true)
         }
-        androidx.compose.foundation.lazy.LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            items(items, key = { it.path }) { f ->
-                val sel = f in picked; val k = if (f.isDirectory) -2 else Media.kind(f)
-                Row(Modifier.fillMaxWidth().background(if (sel) p.accent.copy(alpha = 0.16f) else Color.Transparent, RoundedCornerShape(9.dp))
-                    .pressable({ if (f.isDirectory) { dir = f; q = "" } else if (sel) picked.remove(f) else picked.add(f) }).padding(6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                    Ico(if (f.isDirectory) Ic.Folder else if (k == LT.VIDEO) Ic.Video else if (k == LT.IMAGE) Ic.Image else Ic.File, if (f.isDirectory) p.accent else p.dim, 18.dp)
-                    Column(Modifier.weight(1f)) { Text(f.name, color = p.text, fontSize = 12.sp, maxLines = 1); if (!f.isDirectory) Dim(sizeText(f.length())) }
-                    if (sel) Ico(Ic.Check, p.accent, 15.dp)
+        PreviewSplit(Modifier.weight(1f).fillMaxWidth(), top = {
+            androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                if (folders.isNotEmpty()) item { Dim("Folders · ${folders.size}", Modifier.padding(start = 2.dp)) }
+                items(folders, key = { "d" + it.path }) { f ->
+                    Row(Modifier.fillMaxWidth().pressable({ dir = f; q = "" }).padding(6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                        Ico(Ic.Folder, p.accent, 22.dp); Text(f.name, color = p.text, fontSize = 12.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                    }
                 }
+                fun LazyListScope.group(title: String, l: List<Entry>) {
+                    if (l.isEmpty()) return
+                    item(key = "h$title") { Dim("$title · ${l.size}", Modifier.padding(top = 4.dp, start = 2.dp)) }
+                    items(l, key = { it.uri.toString() }) { e ->
+                        val f = fileOf(e); val sel = f in picked
+                        Row(Modifier.fillMaxWidth().background(if (sel) p.accent.copy(alpha = 0.16f) else Color.Transparent, RoundedCornerShape(9.dp))
+                            .pressable({ active = e; if (e.kind < 0) { /* not importable as media: preview shows nothing */ } else if (sel) picked.remove(f) else picked.add(f) }).padding(4.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                            EntryThumb(e, 160, Modifier.size(52.dp).clip(RoundedCornerShape(7.dp)))
+                            Column(Modifier.weight(1f)) {
+                                Text(e.name, color = p.text, fontSize = 12.sp, maxLines = 1)
+                                Dim(sizeText(e.size) + " · " + java.text.DateFormat.getDateInstance(java.text.DateFormat.SHORT).format(java.util.Date(e.date)))
+                            }
+                            if (sel) Ico(Ic.Check, p.accent, 15.dp)
+                        }
+                    }
+                }
+                group("Videos", vids); group("Pictures", imgs); group("Other files", others)
+                if (ok && all.isEmpty()) item { Dim("Nothing here.") }
             }
-            if (ok && items.isEmpty()) item { Dim("Nothing here.") }
-        }
+        }, bottom = { PreviewPane(active?.takeIf { it.kind >= 0 }, active?.let { fileOf(it) in picked } == true) { active?.let { a -> val f = fileOf(a); if (f in picked) picked.remove(f) else picked.add(f) } } })
     }
 }
