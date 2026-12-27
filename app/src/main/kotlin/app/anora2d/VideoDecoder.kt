@@ -10,6 +10,9 @@ class VideoDecoder(path: String) {
     private var lastUs = -1L
     private var inputDone = false
     private var held = -1
+    private var current: Picture? = null
+    private var prevUs = -1L
+    private var sawEos = false
     private var rotation = 0
     private var bt709 = true
     private var full = false
@@ -30,12 +33,20 @@ class VideoDecoder(path: String) {
         } catch (e: Throwable) { ex.release(); throw e }
     }
 
-    /** Native RGBA buffer (w x h, caller owns) of the frame shown at `us`, or 0 if it can't be decoded. */
-    fun frame(us: Long, frameUs: Long, w: Int, h: Int): Long {
-        val target = firstUs + us
-        if (lastUs < 0 || target <= lastUs + frameUs / 2 || target > lastUs + 1_500_000) {
-            held = -1; codec.flush(); inputDone = false
-            ex.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC); lastUs = -1L
+    class Picture(val img: Image, val rotation: Int, val bt709: Boolean, val full: Boolean) {
+        val y = img.planes[0]; val u = img.planes[1]; val v = img.planes[2]; val crop = img.cropRect
+        val hi = if (img.format == 0x36 /* YCBCR_P010 */) 1 else 0
+    }
+
+    /** The frame shown at `us`. It stays valid until the next call. Null if it can't be decoded. */
+    fun picture(us: Long, frameUs: Long): Picture? {
+        val target = firstUs + us; val half = frameUs / 2
+        val h = current
+        // the held frame still covers this time (footage with a lower frame rate than the project)
+        if (h != null && target > prevUs + half && (target <= lastUs + half || (sawEos && target > lastUs))) return h
+        if (lastUs < 0 || target <= lastUs + half || target > lastUs + 1_500_000) {
+            drop(); codec.flush(); inputDone = false; sawEos = false
+            ex.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC); lastUs = -1L; prevUs = -1L
         }
         val deadline = System.currentTimeMillis() + 4000
         while (System.currentTimeMillis() < deadline) {
@@ -57,30 +68,30 @@ class VideoDecoder(path: String) {
             if (o < 0) continue
             val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
             if (info.size > 0) {
-                if (held >= 0) codec.releaseOutputBuffer(held, false)
-                held = o; lastUs = info.presentationTimeUs
-                if (lastUs >= target - frameUs / 2 || eos) return take(w, h, eos)
+                drop(); held = o; prevUs = lastUs; lastUs = info.presentationTimeUs
+                if (eos) sawEos = true
+                if (lastUs >= target - half || eos) return take()
             } else {
                 codec.releaseOutputBuffer(o, false)
-                if (eos) return take(w, h, true)          // past the end: show the last frame
+                if (eos) { sawEos = true; return take() }          // past the end: show the last frame
             }
         }
-        return 0L
+        return null
     }
 
-    private fun take(w: Int, h: Int, eos: Boolean): Long {
-        val i = held; if (i < 0) { lastUs = -1L; return 0L }
-        var out = 0L
-        codec.getOutputImage(i)?.let { img ->
-            val p = img.planes; val c = img.cropRect
-            val hi = if (img.format == 0x36 /* YCBCR_P010 */) 1 else 0
-            out = Native.nCreate(w, h, 4)
-            Native.nFromYuv(out, p[0].buffer, p[0].rowStride, p[0].pixelStride, p[1].buffer, p[1].rowStride, p[1].pixelStride,
-                p[2].buffer, p[2].rowStride, p[2].pixelStride, hi, c.left, c.top, c.width(), c.height(), rotation, bt709, full)
-            img.close()
-        }
-        codec.releaseOutputBuffer(i, false); held = -1
-        if (eos) lastUs = -1L
+    private fun take(): Picture? {
+        current?.let { return it }
+        if (held < 0) { lastUs = -1L; return null }
+        return codec.getOutputImage(held)?.let { Picture(it, rotation, bt709, full) }.also { current = it }
+    }
+    private fun drop() { current = null; if (held >= 0) codec.releaseOutputBuffer(held, false); held = -1 }
+
+    /** Native RGBA buffer (w x h, caller owns) of the frame shown at `us`, or 0 if it can't be decoded. */
+    fun frame(us: Long, frameUs: Long, w: Int, h: Int): Long {
+        val p = picture(us, frameUs) ?: return 0L
+        val out = Native.nCreate(w, h, 4)
+        Native.nFromYuv(out, p.y.buffer, p.y.rowStride, p.y.pixelStride, p.u.buffer, p.u.rowStride, p.u.pixelStride,
+            p.v.buffer, p.v.rowStride, p.v.pixelStride, p.hi, p.crop.left, p.crop.top, p.crop.width(), p.crop.height(), p.rotation, p.bt709, p.full)
         return out
     }
 

@@ -71,6 +71,7 @@ object Prefs {
     var showScopes by mutableStateOf(true)
     var autosave by mutableStateOf(true)
     var aiDepth by mutableStateOf(true)         // Depth Anything V2 Small for depth of field
+    var showHud by mutableStateOf(false)        // phone health read-out over the viewer
     var exposure by mutableFloatStateOf(0f)    // EXR/HDR preview exposure (stops)
     val rects = mutableStateMapOf<String, List<Float>>()   // free panel rectangles (fractions of the work area), per orientation
     private val DEF = mapOf(
@@ -91,7 +92,7 @@ object Prefs {
         sp = ctx.getSharedPreferences("anora", Context.MODE_PRIVATE)
         theme = sp.getInt("theme", 0).coerceIn(0, PALETTES.size - 1); fontScale = sp.getFloat("font", 1f); quality = sp.getInt("quality", 0); threads = sp.getInt("threads", 0)
         uiScale = sp.getFloat("ui", 0.9f); btnScale = sp.getFloat("btn", 1f); hintScale = sp.getFloat("hint", 1f); dockFrac = sp.getFloat("dockF", 0.36f); dockFracP = sp.getFloat("dockFP", 0.40f); tlFrac = sp.getFloat("tlF", 0.26f)
-        cacheMb = sp.getInt("cache", 256); defCodec = sp.getString("codec", "avc") ?: "avc"; defBitrate = sp.getInt("br", 12); defFps = sp.getInt("fps", 30)
+        cacheMb = sp.getInt("cache", defaultCache(ctx)); showHud = sp.getBoolean("hud", false); defCodec = sp.getString("codec", "avc") ?: "avc"; defBitrate = sp.getInt("br", 12); defFps = sp.getInt("fps", 30)
         animations = sp.getBoolean("anim", true); showScopes = sp.getBoolean("scopes", true); autosave = sp.getBoolean("autosave", true); aiDepth = sp.getBoolean("aidepth", true); exposure = sp.getFloat("exposure", 0f)
         rects.clear(); (sp.getString("rects", "") ?: "").split("|").forEach { e -> val kv = e.split("="); if (kv.size == 2) { val v = kv[1].split(",").mapNotNull { it.toFloatOrNull() }; if (v.size == 4) rects[kv[0]] = v } }
     }
@@ -99,8 +100,13 @@ object Prefs {
         sp.edit().putInt("theme", theme).putFloat("font", fontScale).putInt("quality", quality).putInt("threads", threads).putInt("cache", cacheMb)
             .putFloat("ui", uiScale).putFloat("btn", btnScale).putFloat("hint", hintScale).putFloat("dockF", dockFrac).putFloat("dockFP", dockFracP).putFloat("tlF", tlFrac)
             .putString("codec", defCodec).putInt("br", defBitrate).putInt("fps", defFps).putBoolean("anim", animations).putBoolean("scopes", showScopes)
-            .putBoolean("aidepth", aiDepth).putBoolean("autosave", autosave).putFloat("exposure", exposure)
+            .putBoolean("hud", showHud).putBoolean("aidepth", aiDepth).putBoolean("autosave", autosave).putFloat("exposure", exposure)
             .putString("rects", rects.entries.joinToString("|") { it.key + "=" + it.value.joinToString(",") }).apply()
+    }
+    /** Frame cache default: a tenth of the phone's RAM, between 256 and 768 MB (the cache now also holds finished keyer / effect results). */
+    private fun defaultCache(ctx: Context): Int {
+        val mi = android.app.ActivityManager.MemoryInfo(); (ctx.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager).getMemoryInfo(mi)
+        return ((mi.totalMem / 1048576L / 10).toInt() / 32 * 32).coerceIn(256, 768)
     }
     fun resetLayout() { dockFrac = 0.36f; dockFracP = 0.40f; tlFrac = 0.26f; rects.clear(); save() }
 }

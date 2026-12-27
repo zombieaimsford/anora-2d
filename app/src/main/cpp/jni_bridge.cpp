@@ -22,7 +22,7 @@ static jfloatArray mkArr(JNIEnv* e, const std::vector<float>& v) {
 static std::string str(JNIEnv* e, jstring s) { const char* c = e->GetStringUTFChars(s, nullptr); std::string r = c; e->ReleaseStringUTFChars(s, c); return r; }
 static std::string g_err;
 
-FN(void, nSetThreads)(JNIEnv*, jclass, jint n) { g_threads = std::max(1, std::min(8, (int)n)); }
+FN(void, nSetThreads)(JNIEnv*, jclass, jint n) { g_threads = std::max(1, std::min(8, (int)n)); (void)pool(); }
 FN(jlong, nCreate)(JNIEnv*, jclass, jint w, jint h, jint c) { return H(new Buf(w, h, c)); }
 FN(void, nFree)(JNIEnv*, jclass, jlong h) { delete B(h); }
 FN(jlong, nClone)(JNIEnv*, jclass, jlong h) { return H(new Buf(*B(h))); }
@@ -162,7 +162,7 @@ FN(jlong, nMatteFromBitmap)(JNIEnv* e, jclass, jobject bmp) {
 FN(void, nEffect)(JNIEnv* e, jclass, jlong h, jint id, jfloatArray params, jlong aux) {
   FA p(e, params); Buf* b = B(h);
   switch (id) {
-    case 1: keyer(*b, aux ? B(aux) : nullptr, p.p); break;
+    case 1: { float P[16] = {0}; std::memcpy(P, p.p, sizeof(float) * std::min(p.n, 16)); keyer(*b, aux ? B(aux) : nullptr, P); break; }
     case 2: { int k = p.n > 1 ? (int)p.p[1] : 0;
       if (k <= 0) gaussian(b->d.data(), b->w, b->h, 4, p.p[0]);
       else if (k == 1) boxBlur(b->d.data(), b->w, b->h, 4, (int)std::lround(p.p[0]));
@@ -193,6 +193,23 @@ FN(jfloatArray, nTrack)(JNIEnv* e, jclass, jlong a, jlong b, jfloatArray pts, jf
     out[4 * i] = o[0]; out[4 * i + 1] = o[1]; out[4 * i + 2] = o[2]; out[4 * i + 3] = ok ? 1.f : 0.f; }
   return mkArr(e, out);
 }
+// Pyramids are built once per frame and reused (a track step used to rebuild four of them).
+FN(jlong, nPyrBuild)(JNIEnv*, jclass, jlong h, jint levels) { return reinterpret_cast<jlong>(new Pyr(buildPyr(*B(h), levels))); }
+FN(void, nPyrFree)(JNIEnv*, jclass, jlong p) { delete reinterpret_cast<Pyr*>(p); }
+FN(jfloatArray, nTrackPyr)(JNIEnv* e, jclass, jlong a, jlong b, jfloatArray pts, jfloatArray guess, jint win) {
+  FA p(e, pts), g(e, guess); int n = p.n / 2; const Pyr& pa = *reinterpret_cast<Pyr*>(a); const Pyr& pb = *reinterpret_cast<Pyr*>(b);
+  std::vector<float> out((size_t)n * 4);
+  parallel_each(n, [&](int i) { float o[3]; float gx = g.p ? g.p[2 * i] : p.p[2 * i], gy = g.p ? g.p[2 * i + 1] : p.p[2 * i + 1];
+    bool ok = lkTrack(pa, pb, p.p[2 * i], p.p[2 * i + 1], gx, gy, win, 30, o);
+    out[4 * i] = o[0]; out[4 * i + 1] = o[1]; out[4 * i + 2] = o[2]; out[4 * i + 3] = ok ? 1.f : 0.f; });
+  return mkArr(e, out);
+}
+// Snap a matte to the picture's edges (guided filter, O(1) per pixel).  Used to sharpen low-resolution AI mattes.
+FN(void, nGuide)(JNIEnv*, jclass, jlong img, jlong matte, jint r, jfloat eps) {
+  Buf* im = B(img); Buf* m = B(matte); if (im->w != m->w || im->h != m->h) return;
+  Gray g = toGray(*im); auto o = guided(g.d, m->d, im->w, im->h, std::max(1, (int)r), std::max(1e-6f, (float)eps));
+  for (size_t i = 0; i < o.size(); i++) m->d[i] = clamp01(o[i]);
+}
 FN(jfloatArray, nSimilarity)(JNIEnv* e, jclass, jfloatArray a, jfloatArray b) {
   FA pa(e, a), pb(e, b); float o[4]; similarity(pa.p, pb.p, std::min(pa.n, pb.n) / 2, o); return mkArr(e, std::vector<float>(o, o + 4));
 }
@@ -214,26 +231,35 @@ FN(jfloat, nBench)(JNIEnv*, jclass) {  // ms for a representative 640x360 worklo
   Buf b(640, 360, 4); for (size_t i = 0; i < b.d.size(); i++) b.d[i] = (float)((i * 2654435761u) % 1000) / 1000.f;
   auto t0 = clk::now(); gaussian(b.d.data(), b.w, b.h, 4, 12.f);
   float P[10] = {0, 0, 0, 0, 0, 0.5f, 0.5f, 1, 0, 0}; Buf o = lensDistort(b, P);
-  float key[14] = {1, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 0, 0, 0, 0, 0, 0}; keyer(o, nullptr, key);
+  float key[16] = {1, 0.05f, 0.05f, 0.95f, 0.8f, 12, 4, 0.001f, 0, 0, 0, 0, 0, 0, 0.75f, 0.3f}; keyer(o, nullptr, key);
   return std::chrono::duration<float, std::milli>(clk::now() - t0).count();
 }
 
 // ---- keyer with temporal context, eyedropper sample, object select, LUTs, ML helpers
 FN(void, nKeyTemporal)(JNIEnv* e, jclass, jlong h, jlong hint, jfloatArray params, jlong prev, jlong prevHint, jfloat strength) {
   FA p(e, params); Buf* b = B(h); Buf* pv = B(prev);
+  float P[16] = {0}; std::memcpy(P, p.p, sizeof(float) * std::min(p.n, 16));
   std::vector<float> prior;
   if (pv->w == b->w && pv->h == b->h) {
-    Buf pc = *pv; float p2[14]; std::memcpy(p2, p.p, sizeof(p2)); p2[9] = 1;   // matte view of the previous frame
-    keyer(pc, prevHint ? B(prevHint) : nullptr, p2);
+    // The previous frame's matte only has to be a stable guide, so it is keyed at half resolution when the frame is large.
+    bool lo = b->w > 640;
+    Buf pc = lo ? down2(*pv) : *pv; float p2[16]; std::memcpy(p2, P, sizeof(p2)); p2[9] = 1;   // matte view of the previous frame
+    Buf ph; if (prevHint) ph = lo ? down2(*B(prevHint)) : *B(prevHint);
+    if (lo) { p2[5] = std::max(1.f, std::floor(P[5] * 0.5f)); p2[6] = std::floor(P[6] * 0.5f); p2[8] = std::floor(P[8] * 0.5f); }
+    keyer(pc, prevHint ? &ph : nullptr, p2);
     Buf flow = blockFlow(*b, *pv);                                           // where each current pixel was in the previous frame
     prior.resize(b->n());
-    for (int y = 0; y < b->h; y++) for (int x = 0; x < b->w; x++) {
-      const float* f = flow.px(x, y);
-      int sx = std::min(std::max((int)std::lround(x + f[0]), 0), b->w - 1), sy = std::min(std::max((int)std::lround(y + f[1]), 0), b->h - 1);
-      prior[(size_t)y * b->w + x] = pc.px(sx, sy)[0];
-    }
+    float sc = lo ? 0.5f : 1.f; int pw = pc.w, phh = pc.h;
+    parallel_for(b->h, [&](int y0, int y1) {
+      for (int y = y0; y < y1; y++) for (int x = 0; x < b->w; x++) {
+        const float* f = flow.px(x, y);
+        float sx = std::min(std::max(x + f[0], 0.f), (float)(b->w - 1)), sy = std::min(std::max(y + f[1], 0.f), (float)(b->h - 1));
+        float q[4]; sampleClamp(pc, sx * sc, sy * sc, q); (void)pw; (void)phh;
+        prior[(size_t)y * b->w + x] = q[0];
+      }
+    });
   }
-  keyer(*b, hint ? B(hint) : nullptr, p.p, prior.empty() ? nullptr : &prior, prior.empty() ? 0.f : strength);
+  keyer(*b, hint ? B(hint) : nullptr, P, prior.empty() ? nullptr : &prior, prior.empty() ? 0.f : strength);
 }
 FN(jfloatArray, nSample)(JNIEnv* e, jclass, jlong h, jfloat x, jfloat y, jint rad) {   // average un-premultiplied linear RGB around (x,y)
   Buf* b = B(h); double s[3] = {0, 0, 0}; int cnt = 0;
@@ -297,4 +323,62 @@ FN(void, nFromYuv)(JNIEnv* e, jclass, jlong h, jobject yb, jint ys, jint yp, job
       }
     }
   });
+}
+
+// ---- direct paths for untouched clips: no float compositing, no colour round trip
+static inline void srcXY(int x, int y, int dw, int dh, int sw, int sh, int rot, int& sx, int& sy) {
+  const float fx = (x + 0.5f) / dw, fy = (y + 0.5f) / dh; float nx = fx, ny = fy;
+  if (rot == 90) { nx = fy; ny = 1.f - fx; } else if (rot == 180) { nx = 1.f - fx; ny = 1.f - fy; } else if (rot == 270) { nx = 1.f - fy; ny = fx; }
+  sx = std::max(0, std::min(sw - 1, (int)(nx * sw))); sy = std::max(0, std::min(sh - 1, (int)(ny * sh)));
+}
+#define SRC_PLANES const uint8_t* Y = (const uint8_t*)e->GetDirectBufferAddress(yb); const uint8_t* U = (const uint8_t*)e->GetDirectBufferAddress(ub); \
+  const uint8_t* V = (const uint8_t*)e->GetDirectBufferAddress(vb); if (!Y || !U || !V || sw < 2 || sh < 2) return JNI_FALSE;
+
+FN(jboolean, nYuvToBitmap)(JNIEnv* e, jclass, jobject bmp, jobject yb, jint ys, jint yp, jobject ub, jint us, jint up, jobject vb, jint vs, jint vp,
+                           jint hi, jint cl, jint ct, jint sw, jint sh, jint rot) {
+  SRC_PLANES
+  AndroidBitmapInfo info; void* px;
+  if (AndroidBitmap_getInfo(e, bmp, &info) < 0 || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || AndroidBitmap_lockPixels(e, bmp, &px) < 0) return JNI_FALSE;
+  const int dw = (int)info.width, dh = (int)info.height;
+  parallel_for(dh, [&](int y0, int y1) {
+    for (int y = y0; y < y1; y++) {
+      uint8_t* d = (uint8_t*)px + (size_t)y * info.stride;
+      for (int x = 0; x < dw; x++, d += 4) {
+        int sx, sy; srcXY(x, y, dw, dh, sw, sh, rot, sx, sy);
+        const int c = 298 * (Y[(size_t)(sy + ct) * ys + (size_t)(sx + cl) * yp + hi] - 16) + 128;
+        const size_t ci = (sx + cl) / 2, cj = (sy + ct) / 2;
+        const int u = U[cj * us + ci * up + hi] - 128, v = V[cj * vs + ci * vp + hi] - 128;   // BT.709 limited
+        d[0] = (uint8_t)std::max(0, std::min(255, (c + 459 * v) >> 8));
+        d[1] = (uint8_t)std::max(0, std::min(255, (c - 55 * u - 136 * v) >> 8));
+        d[2] = (uint8_t)std::max(0, std::min(255, (c + 541 * u) >> 8));
+        d[3] = 255;
+      }
+    }
+  });
+  AndroidBitmap_unlockPixels(e, bmp);
+  return JNI_TRUE;
+}
+
+FN(jboolean, nYuvToYuv)(JNIEnv* e, jclass, jobject yb, jint ys, jint yp, jobject ub, jint us, jint up, jobject vb, jint vs, jint vp,
+                        jint hi, jint cl, jint ct, jint sw, jint sh, jint rot,
+                        jobject oy, jint oys, jobject ou, jint ous, jint oup, jobject ov, jint ovs, jint ovp, jint dw, jint dh) {
+  SRC_PLANES
+  uint8_t* DY = (uint8_t*)e->GetDirectBufferAddress(oy); uint8_t* DU = (uint8_t*)e->GetDirectBufferAddress(ou); uint8_t* DV = (uint8_t*)e->GetDirectBufferAddress(ov);
+  if (!DY || !DU || !DV) return JNI_FALSE;
+  parallel_for(dh / 2, [&](int a, int b) {
+    for (int cy = a; cy < b; cy++) {
+      for (int j = 0; j < 2; j++) {
+        const int y = cy * 2 + j; uint8_t* d = DY + (size_t)y * oys;
+        if (rot == 0 && yp == 1) { std::memcpy(d, Y + (size_t)(y + ct) * ys + cl + hi, dw); continue; }
+        for (int x = 0; x < dw; x++) { int sx, sy; srcXY(x, y, dw, dh, sw, sh, rot, sx, sy); d[x] = Y[(size_t)(sy + ct) * ys + (size_t)(sx + cl) * yp + hi]; }
+      }
+      for (int cx = 0; cx < dw / 2; cx++) {
+        int sx, sy; srcXY(cx, cy, dw / 2, dh / 2, sw, sh, rot, sx, sy);
+        const size_t ci = (sx + cl) / 2, cj = (sy + ct) / 2;
+        DU[(size_t)cy * ous + cx * oup] = U[cj * us + ci * up + hi];
+        DV[(size_t)cy * ovs + cx * ovp] = V[cj * vs + ci * vp + hi];
+      }
+    }
+  });
+  return JNI_TRUE;
 }

@@ -58,7 +58,7 @@ fun curveLut(c: FloatArray): FloatArray {
     return out
 }
 
-class Src(val h: Long, val w: Int, val hh: Int)
+class Src(val h: Long, val w: Int, val hh: Int, val key: String = "")
 
 /** Renders a project frame: layers -> effects -> masks -> transform/motion blur -> blend, all in native linear float. */
 class Compositor(val ctx: Context, val p: Project) {
@@ -79,6 +79,37 @@ class Compositor(val ctx: Context, val p: Project) {
             VideoDecoder(l.src).also { decoders[l.id] = it }
         } catch (e: Throwable) { noDecoder.add(l.id); null }
     }
+    /** The clip that alone makes up this frame: full canvas, opaque, nothing applied. Null if real compositing is needed. */
+    fun plainVideo(frame: Int): Layer? {
+        val t = frame.toFloat()
+        val l = p.layers.toList().lastOrNull { it.visible && frame >= it.inF && frame < it.outF } ?: return null
+        if (l.type != LT.VIDEO || l.natW <= 0 || l.natH <= 0 || l.blend != 0 || l.op.at(t) < 0.999f) return null
+        if (l.effects.any { it.enabled } || l.roto || l.masks.isNotEmpty() || l.motionBlur || l.parent.isNotEmpty() || l.linkTrack.isNotEmpty() || hasRoto(l, frame, true)) return null
+        if (abs(l.rot.at(t)) > 0.001f) return null
+        val fx = p.w.toFloat() / l.natW; val fy = p.h.toFloat() / l.natH
+        val x0 = l.px.at(t) - l.ax.at(t) * l.sx.at(t); val y0 = l.py.at(t) - l.ay.at(t) * l.sy.at(t)
+        val fills = abs(l.sx.at(t) - fx) < 0.002f * fx && abs(l.sy.at(t) - fy) < 0.002f * fy && abs(fx - fy) < 0.005f * fx && abs(x0) < 1f && abs(y0) < 1f
+        return if (fills) l else null
+    }
+    private fun picture(l: Layer, frame: Int): VideoDecoder.Picture? {
+        val sf = l.srcStart + ((frame - l.inF) * l.speed).roundToInt()
+        val pic = try { decoder(l)?.picture((sf / p.fps * 1_000_000L).toLong().coerceAtLeast(0), (1_000_000L / p.fps).toLong()) }
+                  catch (e: Throwable) { decoders.remove(l.id)?.release(); noDecoder.add(l.id); null }
+        return pic?.takeIf { it.bt709 && !it.full }
+    }
+    fun drawPlain(l: Layer, frame: Int, bmp: Bitmap): Boolean {
+        val s = picture(l, frame) ?: return false
+        return Native.nYuvToBitmap(bmp, s.y.buffer, s.y.rowStride, s.y.pixelStride, s.u.buffer, s.u.rowStride, s.u.pixelStride,
+            s.v.buffer, s.v.rowStride, s.v.pixelStride, s.hi, s.crop.left, s.crop.top, s.crop.width(), s.crop.height(), s.rotation)
+    }
+    /** Copies the decoded frame straight into an encoder image of the same size. */
+    fun copyPlain(l: Layer, frame: Int, out: android.media.Image, w: Int, h: Int): Boolean {
+        if (l.natW != w || l.natH != h) return false
+        val s = picture(l, frame) ?: return false; val o = out.planes
+        return Native.nYuvToYuv(s.y.buffer, s.y.rowStride, s.y.pixelStride, s.u.buffer, s.u.rowStride, s.u.pixelStride,
+            s.v.buffer, s.v.rowStride, s.v.pixelStride, s.hi, s.crop.left, s.crop.top, s.crop.width(), s.crop.height(), s.rotation,
+            o[0].buffer, o[0].rowStride, o[1].buffer, o[1].rowStride, o[1].pixelStride, o[2].buffer, o[2].rowStride, o[2].pixelStride, w, h)
+    }
     private fun cached(l: Layer, frame: Int, scale: Float): Boolean {
         if (l.type != LT.VIDEO) return true
         val smp = sampleFor(max(1, l.natW), max(16f, l.natW * abs(l.sx.at(frame.toFloat())) * scale))
@@ -90,7 +121,10 @@ class Compositor(val ctx: Context, val p: Project) {
         decoders.values.forEach { it.release() }; decoders.clear(); noDecoder.clear()
         retrievers.values.forEach { try { it.release() } catch (e: Exception) {} }; retrievers.clear()
     }
-    fun invalidate() { cache.values.forEach { Native.nFree(it.h) }; cache.clear(); cacheBytes = 0; seqFiles.clear() }
+    /** Requests a cache flush.  It is carried out at the start of the next render (never while another thread holds a handle). */
+    @Volatile private var wantInvalidate = false
+    fun invalidate() { wantInvalidate = true }
+    private fun doInvalidate() { wantInvalidate = false; cache.values.forEach { Native.nFree(it.h) }; cache.clear(); cacheBytes = 0; seqFiles.clear() }
 
     private fun put(key: String, h: Long, w: Int, hh: Int, c: Int = 4): Src {
         val e = Entry(h, w.toLong() * hh * c * 4)
@@ -102,9 +136,9 @@ class Compositor(val ctx: Context, val p: Project) {
             val en = it.next(); if (en.key == key) continue
             Native.nFree(en.value.h); cacheBytes -= en.value.bytes; it.remove()
         }
-        return Src(h, w, hh)
+        return Src(h, w, hh, key)
     }
-    private fun get(key: String): Src? = cache[key]?.let { Src(it.h, Native.nWidth(it.h), Native.nHeight(it.h)) }
+    private fun get(key: String): Src? = cache[key]?.let { Src(it.h, Native.nWidth(it.h), Native.nHeight(it.h), key) }
 
     private fun sampleFor(natW: Int, want: Float): Int { var s = 1; while (natW / (s * 2f) >= want && s < 16) s *= 2; return s }
 
@@ -223,12 +257,26 @@ class Compositor(val ctx: Context, val p: Project) {
         val m = floatArrayOf(c, -sn, s[2], sn, c, s[3], 0f, 0f, 1f)
         return if (l.linkMode == 1) M3.inv(m) else m
     }
+    private fun rad(d: Float) = Math.toRadians(d.toDouble()).toFloat()
+    private fun localM(l: Layer, t: Float): FloatArray = M3.mul(M3.tr(l.px.at(t), l.py.at(t)), M3.mul(M3.rot(rad(l.rot.at(t))),
+        M3.mul(M3.sc(l.sx.at(t), l.sy.at(t)), M3.tr(-l.ax.at(t), -l.ay.at(t)))))
+    fun parentOf(l: Layer): Layer? = if (l.parent.isEmpty()) null else p.layer(l.parent)
+    /** True when [x] is [ancestor] or sits anywhere below it in the parent chain. */
+    fun isDescendant(x: Layer, ancestor: Layer): Boolean { var c: Layer? = x; var n = 0; while (c != null && n++ < 64) { if (c.id == ancestor.id) return true; c = parentOf(c) }; return false }
+    fun depthOf(l: Layer): Int { var c = parentOf(l); var n = 0; while (c != null && n < 16) { n++; c = parentOf(c) }; return n }
+    /** Layer's natural pixels -> project pixels: own transform, then every ancestor's, then its track (hierarchical parenting). */
+    fun worldNat(l: Layer, t: Float, withTrack: Boolean = true, depth: Int = 0): FloatArray {
+        var m = localM(l, t)
+        val par = parentOf(l)
+        if (par != null && depth < 16) m = M3.mul(worldNat(par, t, true, depth + 1), m)
+        if (withTrack) trackSim(l, t.roundToInt())?.let { m = M3.mul(it, m) }
+        return m
+    }
+    /** Matrix of the parent's space (identity when there is no parent). */
+    fun parentWorld(l: Layer, t: Float): FloatArray = parentOf(l)?.let { worldNat(it, t) } ?: M3.id()
     /** Buffer pixels -> project pixels (no preview scale). */
     fun bufToProject(l: Layer, frame: Int, bw: Int, bh: Int, withTrack: Boolean = true): FloatArray {
-        val t = frame.toFloat()
-        var m = M3.mul(M3.tr(l.px.at(t), l.py.at(t)), M3.mul(M3.rot(Math.toRadians(l.rot.at(t).toDouble()).toFloat()),
-            M3.mul(M3.sc(l.sx.at(t), l.sy.at(t)), M3.mul(M3.tr(-l.ax.at(t), -l.ay.at(t)), M3.sc(l.natW.toFloat() / bw, l.natH.toFloat() / bh)))))
-        if (withTrack) trackSim(l, frame)?.let { m = M3.mul(it, m) }
+        var m = M3.mul(worldNat(l, frame.toFloat(), withTrack), M3.sc(l.natW.toFloat() / bw, l.natH.toFloat() / bh))
         pinMatrix(l, frame, bw, bh)?.let { m = it }
         return m
     }
@@ -240,8 +288,8 @@ class Compositor(val ctx: Context, val p: Project) {
         val h = Native.nHomography(src, cur.copyOf(8)); return if (h.size == 9) h else null
     }
     private fun maskPts(m: Mask, t: Float, bw: Int, bh: Int): FloatArray {
-        val n = m.pts.size / 2; var cx = 0f; var cy = 0f
-        val px = FloatArray(n * 2) { if (it % 2 == 0) m.pts[it] * bw else m.pts[it] * bh }
+        val fl = m.flatten(); val n = fl.size / 2; var cx = 0f; var cy = 0f
+        val px = FloatArray(n * 2) { if (it % 2 == 0) fl[it] * bw else fl[it] * bh }
         for (i in 0 until n) { cx += px[2 * i]; cy += px[2 * i + 1] }; cx /= max(1, n); cy /= max(1, n)
         val s = m.scale.at(t); val r = Math.toRadians(m.rot.at(t).toDouble()).toFloat(); val co = cos(r); val si = sin(r)
         val ox = m.ox.at(t) * bw; val oy = m.oy.at(t) * bh
@@ -253,10 +301,10 @@ class Compositor(val ctx: Context, val p: Project) {
         return o
     }
     private fun applyMasks(l: Layer, work: Long, bw: Int, bh: Int, t: Float) {
-        if (l.masks.isEmpty()) return
+        val ms = l.masks.toList(); if (ms.none { it.pts.size >= 6 }) return
         val mask = Native.nCreate(bw, bh, 1)
-        if (l.masks.first().mode != 0) Native.nFill(mask, 1f, 1f, 1f, 1f)
-        for (m in l.masks) if (m.pts.size >= 6) Native.nMaskPoly(mask, maskPts(m, t, bw, bh), m.feather * bw / max(1, l.natW), m.invert, m.mode)
+        if (ms.first().mode != 0) Native.nFill(mask, 1f, 1f, 1f, 1f)
+        for (m in ms) if (m.pts.size >= 6) Native.nMaskPoly(mask, maskPts(m, t, bw, bh), m.feather * bw / max(1, l.natW), m.invert, m.mode)
         Native.nMultiplyAlpha(work, mask, false); Native.nFree(mask)
     }
 
@@ -295,13 +343,13 @@ class Compositor(val ctx: Context, val p: Project) {
     private fun applyEffects(l: Layer, work: Long, frame: Int, scale: Float, matte: Long) {
         val t = frame.toFloat(); val bw = Native.nWidth(work); val bh = Native.nHeight(work)
         val bs = bw.toFloat() / max(1, l.natW)
-        for (e in l.effects) {
+        for (e in l.effects.toList()) {
             if (!e.enabled) continue
             when (e.type) {
                 "key" -> {
                     val f = floatArrayOf(e.p("screen", t).roundToInt().toFloat(), e.p("tol", t), e.p("cb", t), e.p("cw", t), e.p("despill", t),
                         max(1f, e.p("band", t) * bs), (e.p("refine", t) * bs).roundToInt().toFloat(), e.p("eps", t), (e.p("despeckle", t) * bs).roundToInt().toFloat(), e.p("view", t).roundToInt().toFloat(),
-                        if (e.p("custom", t) > 0.5f) 1f else 0f, e.p("sr", t), e.p("sg", t), e.p("sb", t))
+                        if (e.p("custom", t) > 0.5f) 1f else 0f, e.p("sr", t), e.p("sg", t), e.p("sb", t), e.p("hair", t), e.p("mblur", t))
                     val tmp = e.p("temporal", t)
                     val prev = if (tmp > 0.01f && frame - 1 >= l.inF && (!playback || cached(l, frame - 1, scale))) source(l, frame - 1, scale) else null
                     if (prev != null && prev.w == bw && prev.hh == bh) {
@@ -332,43 +380,81 @@ class Compositor(val ctx: Context, val p: Project) {
         }
     }
 
+    // ------------------------------------------------------------------ effect-result cache
+    private fun rotoStamp(l: Layer, frame: Int, excl: Boolean): Long { val f = rotoFile(l, l.srcStart + ((frame - l.inF) * l.speed).roundToInt(), excl); return if (f.exists()) f.lastModified() xor f.length() else 0L }
+    /** Everything that decides the pixels of a layer after effects + mattes + masks, but nothing about its transform.
+     *  Moving, scaling or fading a keyed layer, or editing another layer, therefore reuses the finished result instead of re-keying. */
+    private fun fxSig(l: Layer, s: Src, frame: Int, scale: Float, t: Float): String {
+        val sb = StringBuilder(s.key).append('|').append(s.w).append('x').append(s.hh).append('|')
+        for (e in l.effects.toList()) {
+            if (!e.enabled) continue
+            sb.append(e.type).append(':').append(e.ref).append(':')
+            for (pd in Fx.def(e.type).params) sb.append(e.p(pd.key, t)).append(',')
+            if (e.type == "grade") for (c in e.curves) sb.append(c.contentHashCode()).append(',')
+            when (e.type) {
+                "lens", "dgauss" -> { sb.append(l.depthRef).append(Prefs.aiDepth); p.layer(l.depthRef.ifEmpty { e.ref })?.let { dl -> source(dl, frame, scale)?.key?.let { sb.append(it) } } }
+                "vecblur" -> source(l, frame + 1, scale)?.key?.let { sb.append(it) }
+                "key" -> if (e.p("temporal", t) > 0.01f && frame - 1 >= l.inF) { source(l, frame - 1, scale)?.key?.let { sb.append(it) }; if (l.roto) sb.append(rotoStamp(l, frame - 1, false)) }
+            }
+            sb.append(';')
+        }
+        if (l.roto) sb.append("r").append(rotoStamp(l, frame, false))
+        sb.append("x").append(rotoStamp(l, frame, true))
+        for (m in l.masks.toList()) {
+            sb.append("m").append(m.flatten().contentHashCode()).append(m.feather).append(m.invert).append(m.mode)
+                .append(m.ox.at(t)).append(m.oy.at(t)).append(m.scale.at(t)).append(m.rot.at(t))
+        }
+        return sb.toString()
+    }
+
     // ------------------------------------------------------------------ frame
     /** Returns a native comp buffer (caller frees). */
     fun render(frame: Int, scale: Float): Long {
+        if (wantInvalidate) doInvalidate()
         val W = max(2, (p.w * scale).roundToInt() and 1.inv()); val H = max(2, (p.h * scale).roundToInt() and 1.inv())
         val sx = W.toFloat() / p.w; val sy = H.toFloat() / p.h
         val comp = Native.nCreate(W, H, 4)
         Native.nFill(comp, srgbToLin(Color.red(p.bg) / 255f), srgbToLin(Color.green(p.bg) / 255f), srgbToLin(Color.blue(p.bg) / 255f), Color.alpha(p.bg) / 255f)
         val t = frame.toFloat()
-        for (l in p.layers) {
+        for (l in p.layers.toList()) {
             if (!l.visible || frame < l.inF || frame >= l.outF) continue
             if (l.type == LT.ADJ) {
                 val tmp = Native.nClone(comp); applyEffects(l, tmp, frame, scale, 0L)
                 Native.nBlend(comp, tmp, M3.id(), l.op.at(t).coerceIn(0f, 1f), 0, 0L); Native.nFree(tmp); continue
             }
-            val s = source(l, frame, scale) ?: continue
-            val work = Native.nClone(s.h)
-            val matte = if (l.roto) rotoMatte(l, frame, s.w, s.hh) else 0L
-            applyEffects(l, work, frame, scale, matte)
-            if (l.roto && matte != 0L && l.effects.none { it.type == "key" && it.enabled }) Native.nMultiplyAlpha(work, matte, false)
-            if (matte != 0L) Native.nFree(matte)
-            val ex = rotoMatte(l, frame, s.w, s.hh, true)
-            if (ex != 0L) { Native.nMultiplyAlpha(work, ex, true); Native.nFree(ex) }   // objects the user clicked to remove
-            applyMasks(l, work, s.w, s.hh, t)
+            val s0 = source(l, frame, scale) ?: continue
+            // Layers with nothing to apply are blended straight from the cached source: no copy at all.
+            val needFx = l.effects.any { it.enabled && it.type != "pin" } || (l.roto && hasRoto(l, frame)) || l.masks.any { it.pts.size >= 6 } || hasRoto(l, frame, true)
+            var work = s0.h
+            if (needFx) {
+                val fk = "fx:${l.id}:" + fxSig(l, s0, frame, scale, t)
+                val hit = get(fk)
+                if (hit != null) work = hit.h
+                else {
+                    val s = source(l, frame, scale) ?: continue   // fxSig may have evicted s0; fetch again
+                    val w = Native.nClone(s.h)
+                    val matte = if (l.roto) rotoMatte(l, frame, s.w, s.hh) else 0L
+                    applyEffects(l, w, frame, scale, matte)
+                    if (l.roto && matte != 0L && l.effects.none { it.type == "key" && it.enabled }) Native.nMultiplyAlpha(w, matte, false)
+                    if (matte != 0L) Native.nFree(matte)
+                    val ex = rotoMatte(l, frame, s.w, s.hh, true)
+                    if (ex != 0L) { Native.nMultiplyAlpha(w, ex, true); Native.nFree(ex) }   // objects the user clicked to remove
+                    applyMasks(l, w, s.w, s.hh, t)
+                    work = put(fk, w, s.w, s.hh).h   // the cache owns it from here on
+                }
+            }
+            val sw = Native.nWidth(work); val shh = Native.nHeight(work)
             val opacity = l.op.at(t).coerceIn(0f, 1f)
-            fun inv(f: Float): FloatArray? = M3.inv(M3.mul(M3.sc(sx, sy), bufToProject(l, f.roundToInt(), s.w, s.hh)).let { it })
-            val moving = l.motionBlur && (l.px.animated() || l.py.animated() || l.rot.animated() || l.sx.animated() || l.sy.animated() || l.linkTrack.isNotEmpty())
+            fun inv(f: Float): FloatArray? = M3.inv(M3.mul(M3.sc(sx, sy), bufToProject(l, f.roundToInt(), sw, shh)))
+            val moving = l.motionBlur && (l.px.animated() || l.py.animated() || l.rot.animated() || l.sx.animated() || l.sy.animated() || l.linkTrack.isNotEmpty() || l.parent.isNotEmpty())
             if (moving) {
                 val f0 = t - l.shutter * 0.5f; val f1 = t + l.shutter * 0.5f
-                // matrices evaluated at fractional frames: reuse the nearest-frame track, animated props are continuous
+                // matrices evaluated at fractional frames: reuse the nearest-frame track, animated props (and parents) are continuous
                 fun mAt(f: Float): FloatArray? {
-                    val tt = f
-                    val m = M3.mul(M3.tr(l.px.at(tt), l.py.at(tt)), M3.mul(M3.rot(Math.toRadians(l.rot.at(tt).toDouble()).toFloat()),
-                        M3.mul(M3.sc(l.sx.at(tt), l.sy.at(tt)), M3.mul(M3.tr(-l.ax.at(tt), -l.ay.at(tt)), M3.sc(l.natW.toFloat() / s.w, l.natH.toFloat() / s.hh)))))
-                    val tm = trackSim(l, f.roundToInt()); val full = if (tm != null) M3.mul(tm, m) else m
+                    val full = M3.mul(worldNat(l, f), M3.sc(l.natW.toFloat() / sw, l.natH.toFloat() / shh))
                     return M3.inv(M3.mul(M3.sc(sx, sy), full))
                 }
-                val a = M3.apply(M3.inv(mAt(f0) ?: M3.id()) ?: M3.id(), s.w / 2f, s.hh / 2f); val b = M3.apply(M3.inv(mAt(f1) ?: M3.id()) ?: M3.id(), s.w / 2f, s.hh / 2f)
+                val a = M3.apply(M3.inv(mAt(f0) ?: M3.id()) ?: M3.id(), sw / 2f, shh / 2f); val b = M3.apply(M3.inv(mAt(f1) ?: M3.id()) ?: M3.id(), sw / 2f, shh / 2f)
                 val disp = hypot(a[0] - b[0], a[1] - b[1])
                 val k = (disp / 2f).toInt().coerceIn(2, 24)
                 val acc = Native.nCreate(W, H, 4)
@@ -377,7 +463,6 @@ class Compositor(val ctx: Context, val p: Project) {
             } else {
                 inv(t)?.let { Native.nBlend(comp, work, it, opacity, l.blend, 0L) }
             }
-            Native.nFree(work)
         }
         return comp
     }

@@ -27,6 +27,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.platform.LocalContext
 import java.io.File
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 
 /**
@@ -161,6 +163,7 @@ private fun ToolsList(ws: Workspace, onProp: (String) -> Unit) {
     NavRow("Ellipse", Ic.Shape, false) { ws.addShape(true) }
     NavRow("Solid colour", Ic.Layers, false) { ws.addSolid(0xFF1B2030.toInt()) }
     NavRow("Adjustment layer", Ic.Sliders, false) { ws.addAdjustment() }
+    NavRow("Null object (parent)", Ic.Plus, false) { ws.addNull() }
     text?.let { t0 -> var t by remember { mutableStateOf(t0) }
         AlertDialog(onDismissRequest = { text = null }, containerColor = p.surface, title = { Title("Text") }, text = { OutlinedTextField(t, { t = it }, modifier = Modifier.fillMaxWidth()) },
             confirmButton = { Btn("Add", { ws.addText(t); text = null }, primary = true) }, dismissButton = { Btn("Cancel", { text = null }) }) }

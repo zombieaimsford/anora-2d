@@ -33,6 +33,10 @@ object Native {
     @JvmStatic external fun nDepthGen(h: Long, params: FloatArray): Long
     @JvmStatic external fun nGrayView(depth: Long): Long
     @JvmStatic external fun nTrack(a: Long, b: Long, pts: FloatArray, guess: FloatArray?, win: Int, levels: Int): FloatArray
+    @JvmStatic external fun nPyrBuild(h: Long, levels: Int): Long
+    @JvmStatic external fun nPyrFree(p: Long)
+    @JvmStatic external fun nTrackPyr(a: Long, b: Long, pts: FloatArray, guess: FloatArray?, win: Int): FloatArray
+    @JvmStatic external fun nGuide(img: Long, matte: Long, r: Int, eps: Float)
     @JvmStatic external fun nSimilarity(a: FloatArray, b: FloatArray): FloatArray
     @JvmStatic external fun nHomography(s: FloatArray, d: FloatArray): FloatArray
     @JvmStatic external fun nRotoSeg(h: Long, fg: FloatArray, bg: FloatArray, edge: Float, refine: Float): Long
@@ -48,6 +52,11 @@ object Native {
     @JvmStatic external fun nGetChannel(h: Long, ch: Int): FloatArray
     @JvmStatic external fun nMatteFromFloats(data: FloatArray, w: Int, hh: Int): Long
     @JvmStatic external fun nBench(): Float
+    @JvmStatic external fun nYuvToBitmap(bmp: Bitmap, y: java.nio.ByteBuffer, ys: Int, yp: Int, u: java.nio.ByteBuffer, us: Int, up: Int, v: java.nio.ByteBuffer, vs: Int, vp: Int,
+                                     hi: Int, cropL: Int, cropT: Int, sw: Int, sh: Int, rot: Int): Boolean
+    @JvmStatic external fun nYuvToYuv(y: java.nio.ByteBuffer, ys: Int, yp: Int, u: java.nio.ByteBuffer, us: Int, up: Int, v: java.nio.ByteBuffer, vs: Int, vp: Int,
+                                     hi: Int, cropL: Int, cropT: Int, sw: Int, sh: Int, rot: Int,
+                                     oy: java.nio.ByteBuffer, oys: Int, ou: java.nio.ByteBuffer, ous: Int, oup: Int, ov: java.nio.ByteBuffer, ovs: Int, ovp: Int, dw: Int, dh: Int): Boolean
     @JvmStatic external fun nFromYuv(h: Long, y: java.nio.ByteBuffer, ys: Int, yp: Int, u: java.nio.ByteBuffer, us: Int, up: Int, v: java.nio.ByteBuffer, vs: Int, vp: Int,
                                      hi: Int, cropL: Int, cropT: Int, sw: Int, sh: Int, rot: Int, bt709: Boolean, full: Boolean)
 }

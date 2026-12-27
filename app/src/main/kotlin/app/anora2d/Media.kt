@@ -118,6 +118,47 @@ object Cutter {
     }
 }
 
+/** Copies the clips' AAC sound, untouched, to where they sit on the timeline. Speed-changed clips stay silent. */
+private class AudioCopy(private val p: Project) {
+    private val clips = p.layers.filter { it.type == LT.VIDEO && it.visible && kotlin.math.abs(it.speed - 1f) < 0.001f }.sortedBy { it.inF }
+    private fun open(path: String): Pair<MediaExtractor, MediaFormat>? {
+        val ex = MediaExtractor()
+        try {
+            ex.setDataSource(path)
+            for (i in 0 until ex.trackCount) {
+                val f = ex.getTrackFormat(i)
+                if (f.getString(MediaFormat.KEY_MIME) == "audio/mp4a-latm") { ex.selectTrack(i); return ex to f }
+            }
+        } catch (e: Exception) {}
+        ex.release(); return null
+    }
+    val format: MediaFormat? = clips.firstNotNullOfOrNull { c -> open(c.src)?.let { (ex, f) -> ex.release(); f } }
+
+    fun write(muxer: MediaMuxer, track: Int) {
+        val want = format ?: return
+        val buf = ByteBuffer.allocateDirect(1 shl 20); val info = MediaCodec.BufferInfo()
+        var lastPts = -1L; var endF = 0
+        for (c in clips) {
+            val from = max(c.inF, endF); val to = minOf(c.outF, p.dur); if (to <= from) continue
+            val (ex, f) = open(c.src) ?: continue
+            try {
+                if (listOf(MediaFormat.KEY_SAMPLE_RATE, MediaFormat.KEY_CHANNEL_COUNT).any { f.getInteger(it) != want.getInteger(it) }) continue
+                val start = ((c.srcStart + from - c.inF) / p.fps * 1e6).toLong()
+                val len = ((to - from) / p.fps * 1e6).toLong(); val offset = (from / p.fps * 1e6).toLong()
+                ex.seekTo(start, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                while (true) {
+                    val ts = ex.sampleTime; if (ts < 0 || ts >= start + len) break
+                    val n = ex.readSampleData(buf, 0); if (n < 0) break
+                    val pts = offset + ts - start
+                    if (pts >= 0 && pts > lastPts) { info.set(0, n, pts, MediaCodec.BUFFER_FLAG_KEY_FRAME); muxer.writeSampleData(track, buf, info); lastPts = pts }
+                    if (!ex.advance()) break
+                }
+                endF = to
+            } finally { ex.release() }
+        }
+    }
+}
+
 // ====================================================================== rendered export (MediaCodec)
 object Exporter {
     fun supportsHevc(): Boolean = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { it.isEncoder && it.supportedTypes.any { t -> t.equals("video/hevc", true) } }
@@ -131,18 +172,23 @@ object Exporter {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             setInteger(MediaFormat.KEY_BIT_RATE, p.bitrate); setInteger(MediaFormat.KEY_FRAME_RATE, p.fps.roundToInt().coerceAtLeast(1))
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            // say what the pixels are, so players don't shift the colours
+            setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+            setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+            setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
         }
         val codec = try { MediaCodec.createEncoderByType(mime) } catch (e: Exception) { return "No encoder for $mime" }
         try { codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE) } catch (e: Exception) { codec.release(); return "Encoder rejected these settings: ${e.message}" }
         codec.start()
         val muxer = MediaMuxer(outFile.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         var track = -1; var started = false; val info = MediaCodec.BufferInfo()
+        val sound = AudioCopy(p); var audioTrack = -1
         fun drain(eos: Boolean) {
             while (true) {
                 val i = codec.dequeueOutputBuffer(info, if (eos) 10_000 else 0)
                 when {
                     i == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!eos) return
-                    i == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> { track = muxer.addTrack(codec.outputFormat); muxer.start(); started = true }
+                    i == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> { track = muxer.addTrack(codec.outputFormat); sound.format?.let { audioTrack = muxer.addTrack(it) }; muxer.start(); started = true }
                     i >= 0 -> {
                         val b = codec.getOutputBuffer(i)
                         if (b != null && info.size > 0 && started && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) muxer.writeSampleData(track, b, info)
@@ -157,21 +203,23 @@ object Exporter {
             val total = p.dur
             for (f in 0 until total) {
                 if (cancel()) { err = "Cancelled"; break }
-                val h = comp.render(f, 1f)
-                // frame buffer might be smaller than W/H only if rounding differed; renderer already forces even sizes
                 var idx = codec.dequeueInputBuffer(10_000)
                 while (idx < 0) { drain(false); idx = codec.dequeueInputBuffer(10_000) }
                 val img = codec.getInputImage(idx)
-                if (img == null) { Native.nFree(h); err = "Encoder gave no input image"; break }
-                val pl = img.planes
-                Native.nToYuv(h, pl[0].buffer, pl[0].rowStride, pl[1].buffer, pl[1].rowStride, pl[1].pixelStride, pl[2].buffer, pl[2].rowStride, pl[2].pixelStride)
-                Native.nFree(h)
+                if (img == null) { err = "Encoder gave no input image"; break }
+                val plain = comp.plainVideo(f)
+                if (plain == null || !comp.copyPlain(plain, f, img, W, H)) {
+                    val h = comp.render(f, 1f); val pl = img.planes
+                    Native.nToYuv(h, pl[0].buffer, pl[0].rowStride, pl[1].buffer, pl[1].rowStride, pl[1].pixelStride, pl[2].buffer, pl[2].rowStride, pl[2].pixelStride)
+                    Native.nFree(h)
+                }
                 codec.queueInputBuffer(idx, 0, W * H * 3 / 2, (f * 1_000_000L / p.fps).toLong(), 0)
                 drain(false); onProgress((f + 1f) / total)
             }
             if (err == null) {
                 var idx = codec.dequeueInputBuffer(10_000); while (idx < 0) { drain(false); idx = codec.dequeueInputBuffer(10_000) }
                 codec.queueInputBuffer(idx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); drain(true)
+                if (audioTrack >= 0) sound.write(muxer, audioTrack)
             }
         } catch (e: Exception) { err = e.message ?: "Export failed" }
         finally {

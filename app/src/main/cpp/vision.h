@@ -102,13 +102,15 @@ inline void keyer(Buf& img, const Buf* hint, const float* P, const std::vector<f
   int w = img.w, h = img.h;
   size_t n = (size_t)w * h;
   std::vector<float> I(n * 3), L(n), a0(n);
-  for (size_t i = 0; i < n; i++) {
-    const float* p = &img.d[i * 4];
-    float inv = p[3] > 1e-5f ? 1.f / p[3] : 0.f;
-    for (int k = 0; k < 3; k++) I[i * 3 + k] = p[k] * inv;
-    a0[i] = p[3];
-    L[i] = enc((I[i * 3] + I[i * 3 + 1] + I[i * 3 + 2]) / 3.f);
-  }
+  parallel_for(h, [&](int y0, int y1) {
+    for (size_t i = (size_t)y0 * w; i < (size_t)y1 * w; i++) {
+      const float* p = &img.d[i * 4];
+      float inv = p[3] > 1e-5f ? 1.f / p[3] : 0.f;
+      for (int k = 0; k < 3; k++) I[i * 3 + k] = p[k] * inv;
+      a0[i] = p[3];
+      L[i] = enc((I[i * 3] + I[i * 3 + 1] + I[i * 3 + 2]) / 3.f);
+    }
+  });
   auto dom = [](const float* c, int s) { return c[s] - std::max(c[(s + 1) % 3], c[(s + 2) % 3]); };
   int sc = (int)P[0];
   bool backdrop = false;   // plain (non green/blue) backdrop -> automatic subject mode
@@ -166,16 +168,38 @@ inline void keyer(Buf& img, const Buf* hint, const float* P, const std::vector<f
   float gsig = std::max(8.f, std::max(w, h) / 20.f);
   std::vector<float> B(n * 3);
   auto estimateB = [&]() {
-    std::vector<float> num(n * 4);
-    for (size_t i = 0; i < n; i++) {
-      for (int k = 0; k < 3; k++) num[i * 4 + k] = wgt[i] * I[i * 3 + k];
-      num[i * 4 + 3] = wgt[i];
-    }
-    gaussian(num.data(), w, h, 4, gsig);
-    for (size_t i = 0; i < n; i++) {
-      float t = smooth(0.02f, 0.2f, num[i * 4 + 3]), dn = std::max(num[i * 4 + 3], 1e-6f);
-      for (int k = 0; k < 3; k++) B[i * 3 + k] = Sc[k] + (num[i * 4 + k] / dn - Sc[k]) * t;
-    }
+    // The backdrop is smooth (sigma >= 8 px), so it is solved at 1/f resolution and interpolated back: ~16x less work.
+    int f = (gsig >= 16.f && std::min(w, h) >= 160) ? 4 : (gsig >= 8.f && std::min(w, h) >= 64 ? 2 : 1);
+    int lw = (w + f - 1) / f, lh = (h + f - 1) / f;
+    Buf num(lw, lh, 4);
+    parallel_for(lh, [&](int y0, int y1) {
+      for (int y = y0; y < y1; y++)
+        for (int x = 0; x < lw; x++) {
+          float acc[4] = {0, 0, 0, 0};
+          for (int j = 0; j < f; j++) {
+            int yy = std::min(h - 1, y * f + j);
+            for (int i = 0; i < f; i++) {
+              size_t k = (size_t)yy * w + std::min(w - 1, x * f + i);
+              float wv = wgt[k];
+              acc[0] += wv * I[k * 3]; acc[1] += wv * I[k * 3 + 1]; acc[2] += wv * I[k * 3 + 2]; acc[3] += wv;
+            }
+          }
+          float inv = 1.f / (f * f);
+          float* o = num.px(x, y);
+          for (int k = 0; k < 4; k++) o[k] = acc[k] * inv;
+        }
+    });
+    gaussian(num.d.data(), lw, lh, 4, gsig / f);
+    parallel_for(h, [&](int y0, int y1) {
+      for (int y = y0; y < y1; y++)
+        for (int x = 0; x < w; x++) {
+          float sm[4];
+          sampleClamp(num, (x + 0.5f) / f - 0.5f, (y + 0.5f) / f - 0.5f, sm);
+          size_t i = (size_t)y * w + x;
+          float t = smooth(0.02f, 0.2f, sm[3]), dn = std::max(sm[3], 1e-6f);
+          for (int k = 0; k < 3; k++) B[i * 3 + k] = Sc[k] + (sm[k] / dn - Sc[k]) * t;
+        }
+    });
   };
   auto noiseSig = [&]() {
     double sa = 0, sn = 0;
@@ -221,29 +245,51 @@ inline void keyer(Buf& img, const Buf* hint, const float* P, const std::vector<f
         al[i] = 1.f + (a - 1.f) * smooth(0.004f, 0.05f, mI);  // near-black pixels: trust "foreground"
       }
   });
-  // ---- hair / fine detail: propagate the opaque foreground colour, re-solve alpha on the mixing line
+  // ---- hair / fine detail / motion blur: propagate the opaque foreground colour, re-solve alpha on the mixing line.
+  //      P[14] hair strength (0..1), P[15] motion-blur edge width (0..1): wider propagation + a more tolerant residual gate,
+  //      and a second, wider pass, so long streaks of blurred hair or limbs are unmixed instead of left half-green.
+  float hairS = clamp01(P[14]), mbW = clamp01(P[15]);
   std::vector<float> Fe(n * 3, 0.f), nearW(n, 0.f);
-  {
-    float s1 = std::max(2.5f, std::max(w, h) / 400.f);
-    std::vector<float> n1(n * 4), n2;
-    for (size_t i = 0; i < n; i++) {
-      float c = smooth(0.9f, 0.99f, al[i]);
-      for (int k = 0; k < 3; k++) n1[i * 4 + k] = c * I[i * 3 + k];
-      n1[i * 4 + 3] = c;
-    }
-    n2 = n1;
-    gaussian(n1.data(), w, h, 4, s1);
-    gaussian(n2.data(), w, h, 4, s1 * 4.f);
+  auto hairPass = [&](float scale, float coreLo) {
+    // Propagated foreground colour is a smooth field: it is computed at 1/2 (sigma s1) and 1/4 (sigma 4*s1) resolution and
+    // sampled back, which is several times cheaper than full-resolution blurs and visually identical.
+    float s1 = std::max(2.5f, std::max(w, h) / 400.f) * scale;
+    int hw = std::max(1, (w + 1) / 2), hh = std::max(1, (h + 1) / 2);
+    Buf n1(hw, hh, 4);
+    parallel_for(hh, [&](int y0, int y1) {
+      for (int y = y0; y < y1; y++)
+        for (int x = 0; x < hw; x++) {
+          float acc[4] = {0, 0, 0, 0};
+          for (int j = 0; j < 2; j++)
+            for (int i = 0; i < 2; i++) {
+              size_t k = (size_t)std::min(h - 1, 2 * y + j) * w + std::min(w - 1, 2 * x + i);
+              float c = smooth(coreLo, 0.99f, al[k]);
+              acc[0] += c * I[k * 3]; acc[1] += c * I[k * 3 + 1]; acc[2] += c * I[k * 3 + 2]; acc[3] += c;
+            }
+          float* o = n1.px(x, y);
+          for (int k = 0; k < 4; k++) o[k] = acc[k] * 0.25f;
+        }
+    });
+    Buf n2 = down2(n1);
+    gaussian(n1.d.data(), n1.w, n1.h, 4, s1 * 0.5f);
+    gaussian(n2.d.data(), n2.w, n2.h, 4, s1);
+    float gLo = 0.06f + 0.18f * mbW, gHi = 0.22f + 0.30f * mbW, boost = 0.4f + 1.2f * hairS;
     parallel_for(h, [&](int y0, int y1) {
       for (int y = y0; y < y1; y++)
         for (int x = 0; x < w; x++) {
           size_t i = (size_t)y * w + x;
-          float d1 = n1[i * 4 + 3], d2 = n2[i * 4 + 3];
+          float q1[4], q2[4];
+          sampleClamp(n1, (x + 0.5f) * 0.5f - 0.5f, (y + 0.5f) * 0.5f - 0.5f, q1);
+          float d1 = q1[3];
           float* f = &Fe[i * 3];
           float nw;
-          if (d1 > 0.03f) { for (int k = 0; k < 3; k++) f[k] = n1[i * 4 + k] / d1; nw = smooth(0.03f, 0.15f, d1); }
-          else if (d2 > 0.004f) { for (int k = 0; k < 3; k++) f[k] = n2[i * 4 + k] / d2; nw = 0.7f * smooth(0.004f, 0.03f, d2); }
-          else { nearW[i] = 0.f; continue; }
+          if (d1 > 0.03f) { for (int k = 0; k < 3; k++) f[k] = q1[k] / d1; nw = smooth(0.03f, 0.15f, d1); }
+          else {
+            sampleClamp(n2, (x + 0.5f) * 0.25f - 0.5f, (y + 0.5f) * 0.25f - 0.5f, q2);
+            float d2 = q2[3];
+            if (d2 > 0.004f) { for (int k = 0; k < 3; k++) f[k] = q2[k] / d2; nw = 0.7f * smooth(0.004f, 0.03f, d2); }
+            else { nearW[i] = 0.f; continue; }
+          }
           nearW[i] = nw;
           const float *c = &I[i * 3], *b = &B[i * 3];
           float v[3], vv = 0, dv = 0, mB = (b[0] + b[1] + b[2]) / 3.f;
@@ -252,11 +298,14 @@ inline void keyer(Buf& img, const Buf* hint, const float* P, const std::vector<f
           float as = clamp01(dv / std::max(vv, 1e-6f));
           float r2 = 0; for (int k = 0; k < 3; k++) { float t = c[k] - (as * f[k] + (1 - as) * b[k]); r2 += t * t; }
           float rn = std::sqrt(r2) / (mB + 0.05f);
-          float conf = smooth(0.12f, 0.45f, rel) * (1.f - smooth(0.06f, 0.22f, rn)) * nw * (1.f - smooth(0.9f, 0.99f, al[i]));
+          float conf = smooth(0.12f, 0.45f, rel) * (1.f - smooth(gLo, gHi, rn)) * nw * (1.f - smooth(0.9f, 0.99f, al[i]));
+          conf = std::min(1.f, conf * boost);
           al[i] += (as - al[i]) * conf;
         }
     });
-  }
+  };
+  hairPass(1.f + 2.f * mbW, 0.9f);
+  if (mbW > 0.25f) hairPass(3.f + 3.f * mbW, 0.95f);   // second, wider pass for long motion-blur streaks
   // ---- glass / water: transmittance alpha.  A region is accepted only if its outline is a real optical edge
   //      (sharp step in T); smooth screen shadows / lighting residue have soft outlines and are rejected.
   {
@@ -748,7 +797,7 @@ inline void geodesicDist(std::vector<float>& D, const std::vector<uint8_t>& seed
       }
   }
 }
-inline Buf rotoCore(const Buf& img, const std::vector<uint8_t>& fg, const std::vector<uint8_t>& bg, const RotoOpts& o) {
+inline Buf rotoCoreImpl(const Buf& img, const std::vector<uint8_t>& fg, const std::vector<uint8_t>& bg, const RotoOpts& o) {
   int w = img.w, h = img.h;
   size_t n = (size_t)w * h;
   std::vector<float> ec(n * 3);
@@ -774,8 +823,7 @@ inline Buf rotoCore(const Buf& img, const std::vector<uint8_t>& fg, const std::v
     Pf[i] = a / (a + c);
   }
   std::vector<float> Df, Db;
-  geodesicDist(Df, fg, Pf, ec, w, h, o.edge);
-  geodesicDist(Db, bg, Pf, ec, w, h, o.edge);
+  parallel_each(2, [&](int k) { if (k == 0) geodesicDist(Df, fg, Pf, ec, w, h, o.edge); else geodesicDist(Db, bg, Pf, ec, w, h, o.edge); });
   Buf out(w, h, 1);
   for (size_t i = 0; i < n; i++) {
     float a = Db[i] / std::max(1e-6f, Df[i] + Db[i]);
@@ -788,6 +836,40 @@ inline Buf rotoCore(const Buf& img, const std::vector<uint8_t>& fg, const std::v
     auto g = guided(L, out.d, w, h, r, o.eps);
     for (size_t i = 0; i < n; i++) out.d[i] = clamp01(g[i]);
   }
+  return out;
+}
+// Geodesic matting is O(pixels x passes).  It is solved at <= ~560 px on the long side, then the result is upsampled and
+// edge-snapped to the full-resolution picture with an O(1) guided filter: 4-16x faster with matching edges.
+inline Buf rotoCore(const Buf& img, const std::vector<uint8_t>& fg, const std::vector<uint8_t>& bg, const RotoOpts& o) {
+  int w = img.w, h = img.h, f = 1;
+  while (std::max(w, h) / f > 560 && f < 8) f *= 2;
+  if (f == 1) return rotoCoreImpl(img, fg, bg, o);
+  Buf small = img;
+  for (int k = f; k > 1; k /= 2) small = down2(small);
+  int lw = small.w, lh = small.h;
+  std::vector<uint8_t> sf((size_t)lw * lh, 0), sb((size_t)lw * lh, 0);
+  std::vector<int> cf((size_t)lw * lh, 0), cb((size_t)lw * lh, 0);
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++) {
+      size_t i = (size_t)y * w + x, j = (size_t)std::min(lh - 1, y / f) * lw + std::min(lw - 1, x / f);
+      cf[j] += fg[i]; cb[j] += bg[i];
+    }
+  for (size_t j = 0; j < sf.size(); j++) { sf[j] = cf[j] > 0 && cf[j] >= cb[j]; sb[j] = cb[j] > 0 && cb[j] > cf[j]; }
+  RotoOpts lo = o; lo.refineR = std::max(1.f, o.refineR);
+  Buf a = rotoCoreImpl(small, sf, sb, lo);
+  Buf out(w, h, 1);
+  out.d = resizePlane(a.d, lw, lh, w, h);
+  for (size_t i = 0; i < out.d.size(); i++) { if (fg[i]) out.d[i] = 1.f; else if (bg[i]) out.d[i] = 0.f; }
+  int r = std::min(24, std::max(2, (int)(o.refineR * f * 0.5f)));
+  std::vector<float> L(img.n());
+  parallel_for(h, [&](int y0, int y1) {
+    for (size_t i = (size_t)y0 * w; i < (size_t)y1 * w; i++) {
+      const float* p = &img.d[i * 4]; float ia = p[3] > 1e-5f ? 1.f / p[3] : 0.f;
+      L[i] = enc((p[0] + p[1] + p[2]) * ia / 3.f);
+    }
+  });
+  auto g = guided(L, out.d, w, h, r, std::max(1e-5f, o.eps));
+  for (size_t i = 0; i < g.size(); i++) { float v = clamp01(g[i]); out.d[i] = fg[i] ? 1.f : (bg[i] ? 0.f : v); }
   return out;
 }
 inline void paintDisk(std::vector<uint8_t>& m, int w, int h, float cx, float cy, float r) {
