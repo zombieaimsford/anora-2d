@@ -263,3 +263,38 @@ FN(jfloatArray, nGetChannel)(JNIEnv* e, jclass, jlong h, jint ch) {  // raw floa
   return mkArr(e, o);
 }
 FN(jlong, nMatteFromFloats)(JNIEnv* e, jclass, jfloatArray data, jint W, jint H2) { FA d(e, data); Buf* b = new Buf(W, H2, 1); std::memcpy(b->d.data(), d.p, std::min((size_t)d.n, b->d.size()) * 4); return H(b); }
+
+// Decoder output (8-bit YUV420, or the high bytes of P010) -> linear float RGBA, scaled and rotated in one pass.
+FN(void, nFromYuv)(JNIEnv* e, jclass, jlong h, jobject yb, jint ys, jint yp, jobject ub, jint us, jint up, jobject vb, jint vs, jint vp,
+                   jint hi, jint cl, jint ct, jint sw, jint sh, jint rot, jboolean bt709, jboolean full) {
+  Buf* b = B(h);
+  const uint8_t* Y = (const uint8_t*)e->GetDirectBufferAddress(yb);
+  const uint8_t* U = (const uint8_t*)e->GetDirectBufferAddress(ub);
+  const uint8_t* V = (const uint8_t*)e->GetDirectBufferAddress(vb);
+  if (!Y || !U || !V || sw < 2 || sh < 2) return;
+  const float ky = full ? 1.f : 255.f / 219.f, kc = full ? 1.f : 255.f / 224.f, off = full ? 0.f : 16.f;
+  const float rv = (bt709 ? 1.5748f : 1.402f) * kc, gu = (bt709 ? 0.1873f : 0.344f) * kc, gv = (bt709 ? 0.4681f : 0.714f) * kc, bu = (bt709 ? 1.8556f : 1.772f) * kc;
+  const float scale = (float)((rot == 90 || rot == 270) ? sh : sw) / std::max(1, b->w);
+  const bool box = scale >= 1.5f; const int o = box ? std::max(1, (int)(scale / 4.f)) : 0;
+  parallel_for(b->h, [&](int y0, int y1) {
+    for (int y = y0; y < y1; y++) {
+      const float fy = (y + 0.5f) / b->h;
+      for (int x = 0; x < b->w; x++) {
+        const float fx = (x + 0.5f) / b->w;
+        float nx = fx, ny = fy;
+        if (rot == 90) { nx = fy; ny = 1.f - fx; } else if (rot == 180) { nx = 1.f - fx; ny = 1.f - fy; } else if (rot == 270) { nx = 1.f - fy; ny = fx; }
+        const int sx = std::min(sw - 1, (int)(nx * sw)), sy = std::min(sh - 1, (int)(ny * sh));
+        auto lum = [&](int i, int j) { i = std::max(0, std::min(sw - 1, i)) + cl; j = std::max(0, std::min(sh - 1, j)) + ct; return (float)Y[(size_t)j * ys + (size_t)i * yp + hi]; };
+        float yy = box ? 0.25f * (lum(sx - o, sy - o) + lum(sx + o, sy - o) + lum(sx - o, sy + o) + lum(sx + o, sy + o)) : lum(sx, sy);
+        yy = (yy - off) * ky;
+        const size_t ci = (size_t)((sx + cl) / 2), cj = (size_t)((sy + ct) / 2);
+        const float cu = U[cj * us + ci * up + hi] - 128.f, cv = V[cj * vs + ci * vp + hi] - 128.f;
+        float* d = b->px(x, y);
+        d[0] = lutAt(luts().dec, clamp01((yy + rv * cv) / 255.f));
+        d[1] = lutAt(luts().dec, clamp01((yy - gu * cu - gv * cv) / 255.f));
+        d[2] = lutAt(luts().dec, clamp01((yy + bu * cu) / 255.f));
+        d[3] = 1.f;
+      }
+    }
+  });
+}

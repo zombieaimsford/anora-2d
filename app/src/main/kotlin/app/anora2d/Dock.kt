@@ -106,7 +106,7 @@ fun LeftPanel(ws: Workspace, prop: String, onProp: (String) -> Unit) {
 
 @Composable
 private fun CompositionList(ws: Workspace, prop: String, onProp: (String) -> Unit, open: MutableList<String>) {
-    val p = LocalPal.current
+    val p = LocalPal.current; val changed = ws.rev
     val pOpen = "project" in open
     NavRow("Project", Ic.Gear, prop == "project" || prop == "scopes", trailing = { Ico(if (pOpen) Ic.Down else Ic.Right, p.dim, 12.dp) }) { if (pOpen) open.remove("project") else open.add("project") }
     if (pOpen) { NavRow("Format & export", null, prop == "project", 1) { onProp("project") }; NavRow("Scopes", null, prop == "scopes", 1) { onProp("scopes") } }
@@ -114,15 +114,18 @@ private fun CompositionList(ws: Workspace, prop: String, onProp: (String) -> Uni
     val layers = ws.project.layers.asReversed()
     if (layers.isEmpty()) Dim("No layers yet. Use Import at the top to bring in footage.", Modifier.padding(6.dp))
     layers.forEach { l ->
+        key(l.id) {
         val sel = l.id == ws.selected; val ex = l.id in open
         NavRow(l.name, when (l.type) { LT.VIDEO -> Ic.Video; LT.IMAGE, LT.SEQ -> Ic.Image; LT.TEXT -> Ic.Text; LT.SHAPE -> Ic.Shape; else -> Ic.Layers }, sel && !ex,
             trailing = {
+                Text("≡", color = p.dim, fontSize = 17.sp, modifier = Modifier.dragReorder(l.id, 30f, false, { d -> ws.moveLayer(l.id, -d) }) { ws.commit() }.padding(horizontal = 8.dp))
                 Ico(if (l.visible) Ic.Eye else Ic.EyeOff, if (l.visible) p.text else p.dim, 14.dp, Modifier.pressable({ l.visible = !l.visible; ws.touch(); ws.commit() }))
                 Ico(if (ex) Ic.Down else Ic.Right, p.dim, 12.dp)
             }) { ws.selected = l.id; ws.touch(); if (ex) open.remove(l.id) else open.add(l.id) }
         if (ex) GROUPS.forEach { (k, n) ->
             val cnt = when (k) { "fx" -> l.effects.size; "masks" -> l.masks.size; else -> 0 }
             NavRow(if (cnt > 0) "$n · $cnt" else n, groupIcon(k), sel && prop == k, 1) { ws.selected = l.id; onProp(k); ws.touch() }
+        }
         }
     }
 }
@@ -176,50 +179,9 @@ fun ImportModal(ws: Workspace, onBrowse: () -> Unit, onDismiss: () -> Unit) {
                 }
                 var tab by remember { mutableIntStateOf(0) }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { Chip("Photos & videos", tab == 0) { tab = 0 }; Chip("Phone storage", tab == 1) { tab = 1 } }
-                Box(Modifier.weight(1f)) { if (tab == 0) MediaPanel(ws, onBrowse, onDismiss) else StorageBrowser(ws, onDismiss) }
+                Box(Modifier.weight(1f)) { if (tab == 0) MediaPanel(ws, onBrowse, onDismiss) else FileExplorer(ws, onDismiss) }
             }
         }
     }
 }
 
-/** Folder-by-folder explorer of the phone's storage (needs "all files" access) with search; select any files and import them. */
-@Composable
-fun StorageBrowser(ws: Workspace, onImported: () -> Unit) {
-    val ctx = LocalContext.current; val p = LocalPal.current
-    val root = remember { android.os.Environment.getExternalStorageDirectory() }
-    var dir by remember { mutableStateOf(root) }; var q by remember { mutableStateOf("") }; var tick by remember { mutableIntStateOf(0) }
-    val picked = remember { mutableStateListOf<File>() }
-    fun access() = if (android.os.Build.VERSION.SDK_INT >= 30) android.os.Environment.isExternalStorageManager() else DeviceMedia.granted(ctx)
-    var ok by remember { mutableStateOf(access()) }
-    val settings = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { ok = access(); tick++ }
-    val perm = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { ok = access(); tick++ }
-    val items = remember(dir, q, tick, ok) { (dir.listFiles() ?: emptyArray()).filter { !it.name.startsWith(".") && it.name.contains(q.trim(), true) }.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })) }
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        SearchField(q, { q = it }, "Search in this folder", Modifier.fillMaxWidth())
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            IconBtn(Ic.Up, { dir.parentFile?.takeIf { dir != root }?.let { dir = it; q = "" } }, enabled = dir != root, size = 26, iconSize = 15)
-            Text(dir.path.removePrefix(root.path).ifEmpty { "/" }.let { "Internal storage$it" }, color = p.dim, fontSize = 10.sp, maxLines = 1, modifier = Modifier.weight(1f))
-        }
-        if (picked.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Btn("Import ${picked.size}", { ws.importUris(picked.map { android.net.Uri.fromFile(it) }); picked.clear(); onImported() }, primary = true); Btn("Clear", { picked.clear() })
-        }
-        if (!ok) Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Dim("To explore your phone's folders (Downloads, DCIM, SD card…) Android needs you to allow file access. Nothing leaves your phone.")
-            Btn("Allow access to files", {
-                if (android.os.Build.VERSION.SDK_INT >= 30) settings.launch(android.content.Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, android.net.Uri.parse("package:" + ctx.packageName)))
-                else perm.launch(DeviceMedia.permissions()) }, primary = true)
-        }
-        androidx.compose.foundation.lazy.LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            items(items, key = { it.path }) { f ->
-                val sel = f in picked; val k = if (f.isDirectory) -2 else Media.kind(f)
-                Row(Modifier.fillMaxWidth().background(if (sel) p.accent.copy(alpha = 0.16f) else Color.Transparent, RoundedCornerShape(9.dp))
-                    .pressable({ if (f.isDirectory) { dir = f; q = "" } else if (sel) picked.remove(f) else picked.add(f) }).padding(6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                    Ico(if (f.isDirectory) Ic.Folder else if (k == LT.VIDEO) Ic.Video else if (k == LT.IMAGE) Ic.Image else Ic.File, if (f.isDirectory) p.accent else p.dim, 18.dp)
-                    Column(Modifier.weight(1f)) { Text(f.name, color = p.text, fontSize = 12.sp, maxLines = 1); if (!f.isDirectory) Dim(sizeText(f.length())) }
-                    if (sel) Ico(Ic.Check, p.accent, 15.dp)
-                }
-            }
-            if (ok && items.isEmpty()) item { Dim("Nothing here.") }
-        }
-    }
-}

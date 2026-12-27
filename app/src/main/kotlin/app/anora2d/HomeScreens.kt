@@ -146,49 +146,12 @@ fun HomeScreen(onOpen: (Project) -> Unit, onSettings: () -> Unit, onFiles: () ->
     }
 }
 
-// ============================================================ file browser (the app's own storage)
+// ============================================================ file browser
 @Composable
-fun FilesScreen(onBack: () -> Unit, onPick: ((File) -> Unit)?) {
-    val ctx = LocalContext.current; val pal = LocalPal.current
-    val root = ctx.filesDir
-    var dir by remember { mutableStateOf(root) }
-    var tick by remember { mutableIntStateOf(0) }
-    var selected by remember { mutableStateOf<File?>(null) }
-    val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri: Uri? ->
-        val f = selected; if (uri != null && f != null && f.isFile) ctx.contentResolver.openOutputStream(uri)?.use { o -> f.inputStream().use { it.copyTo(o) } }
-    }
-    var query by remember { mutableStateOf("") }
-    val files = remember(dir, tick, query) {
-        val all = if (query.isBlank()) (dir.listFiles() ?: emptyArray()).toList() else dir.walkTopDown().filter { it.name.contains(query.trim(), true) && it != dir }.take(400).toList()
-        all.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
-    }
-    Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-        Row(Modifier.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconBtn(Ic.Back, { if (dir != root && onPick == null) dir = dir.parentFile ?: root else onBack() })
-            Spacer(Modifier.width(10.dp)); Title("Files", Modifier.weight(1f))
-        }
-        SearchField(query, { query = it }, "Search files and folders", Modifier.fillMaxWidth().padding(bottom = 8.dp))
-        Dim(dir.path.removePrefix(root.parentFile?.path ?: "") .ifEmpty { "/" }, Modifier.padding(bottom = 8.dp))
-        if (dir != root && query.isBlank()) Btn("Up one folder", { dir = dir.parentFile ?: root }, Modifier.padding(bottom = 8.dp))
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(files, key = { it.path }) { f ->
-                Glass(Modifier.fillMaxWidth().pressable({ if (f.isDirectory) { dir = f; query = "" } else selected = f }), corner = 12) {
-                    Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Ico(if (f.isDirectory) Ic.Folder else when (Media.kind(f)) { LT.VIDEO -> Ic.Video; LT.IMAGE -> Ic.Image; else -> Ic.File }, pal.accent, 20.dp)
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) { Text(f.name, color = pal.text, maxLines = 1, fontSize = 14.sp); Dim(if (f.isDirectory) "${f.listFiles()?.size ?: 0} items" else sizeText(f.length())) }
-                    }
-                }
-            }
-        }
-    }
-    selected?.let { f ->
-        AlertDialog(onDismissRequest = { selected = null }, containerColor = pal.surface, title = { Title(f.name) }, text = { Dim(sizeText(f.length())) },
-            confirmButton = { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (onPick != null) Btn("Import", { onPick(f); selected = null }, primary = true)
-                else Btn("Save to device", { saver.launch(f.name) }, primary = true)
-                Btn("Delete", { f.delete(); selected = null; tick++ }) } },
-            dismissButton = { Btn("Close", { selected = null }) })
+fun FilesScreen(onBack: () -> Unit) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 10.dp)) {
+        Row(Modifier.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) { IconBtn(Ic.Back, onBack); Spacer(Modifier.width(10.dp)); Title("Files") }
+        Box(Modifier.weight(1f)) { FileExplorer(null, onBack) }
     }
 }
 fun sizeText(b: Long): String = if (b > 1 shl 30) "%.1f GB".format(b / 1073741824.0) else if (b > 1 shl 20) "%.1f MB".format(b / 1048576.0) else "${b / 1024} KB"

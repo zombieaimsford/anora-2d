@@ -162,16 +162,24 @@ fun EffectsTab(ws: Workspace) = NeedLayer(ws) { l ->
         val e = lutTarget
         if (uri != null && e != null) { try { val f = Media.copyIn(ctx, uri, Repo.media(ctx, ws.project.id), Media.displayName(ctx, uri)); e.ref = f.path; ws.touch(); ws.commit() } catch (x: Exception) { ws.toast("Could not read the LUT file") } }
     }
-    FxCard("＋ Add effect", addOpen, { addOpen = !addOpen }) { FlowRow2 { Fx.list.forEach { d -> Chip(d.title, false) { ws.addEffect(d.type); addOpen = false } } } }
+    Box {
+        Btn("＋ Add effect ▾", { addOpen = true }, Modifier.fillMaxWidth(), primary = true)
+        DropdownMenu(expanded = addOpen, onDismissRequest = { addOpen = false }) {
+            Fx.list.forEach { d -> DropdownMenuItem(text = { Text(d.title, fontSize = 13.sp) }, onClick = { ws.addEffect(d.type); addOpen = false }) }
+        }
+    }
+    if (l.effects.isEmpty()) Dim("No effects on this layer.") else Dim("Applied top to bottom. Drag ≡ to reorder.")
     l.effects.toList().forEachIndexed { idx, e ->
         val d = Fx.def(e.type)
         key(e) {
             var open by remember { mutableStateOf(false) }
             var wheel by remember { mutableStateOf(false) }
             FxCard(d.title, open, { open = !open }, head = {
+                val changed = ws.rev
+                Text("≡", color = pal.dim, fontSize = 17.sp, modifier = Modifier.dragReorder(e, 30f, false, { dir -> ws.moveEffect(l, e, dir) }) { ws.commit() }.padding(horizontal = 8.dp))
                 if (e.type == "key") { Ico(Ic.Pipette, if (ws.tool == 5) pal.accent else pal.text, 15.dp, Modifier.pressable({ ws.tool = if (ws.tool == 5) 0 else 5; if (ws.tool == 5) open = true })); KeySwatch(e) }
-                Ico(if (e.enabled) Ic.Eye else Ic.EyeOff, if (e.enabled) pal.text else pal.dim, 14.dp, Modifier.pressable({ e.enabled = !e.enabled; ws.touch(); ws.commit() }))
-                Ico(Ic.Close, pal.dim, 13.dp, Modifier.pressable({ ws.edit { l.effects.remove(e) }; ws.commit() }))
+                IconBtn(if (e.enabled) Ic.Eye else Ic.EyeOff, { e.enabled = !e.enabled; ws.touch(); ws.commit() }, size = 26, iconSize = 15)
+                IconBtn(Ic.Trash, { ws.edit { l.effects.remove(e) }; ws.commit() }, size = 26, iconSize = 15)
             }) {
                 if (d.hint.isNotEmpty()) Dim(d.hint)
                 if (e.type == "gauss") { Dim("Blur type"); FlowRow2 { Fx.GAUSS_KINDS.forEachIndexed { i, n -> Chip(n, e.p("kind", 0f).roundToInt() == i) { e.params["kind"]!!.base = i.toFloat(); ws.touch(); ws.commit() } } } }

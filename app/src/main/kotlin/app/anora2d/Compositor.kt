@@ -67,9 +67,27 @@ class Compositor(val ctx: Context, val p: Project) {
     private var cacheBytes = 0L
     private val retrievers = HashMap<String, MediaMetadataRetriever>()
     private val seqFiles = HashMap<String, List<File>>()
+    private val decoders = LinkedHashMap<String, VideoDecoder>(8, 0.75f, true)
+    private val noDecoder = HashSet<String>()
+    var playback = false
+
+    private fun decoder(l: Layer): VideoDecoder? {
+        decoders[l.id]?.let { return it }
+        if (l.id in noDecoder) return null
+        return try {
+            while (decoders.size >= 3) { val k = decoders.keys.first(); decoders.remove(k)?.release() }
+            VideoDecoder(l.src).also { decoders[l.id] = it }
+        } catch (e: Throwable) { noDecoder.add(l.id); null }
+    }
+    private fun cached(l: Layer, frame: Int, scale: Float): Boolean {
+        if (l.type != LT.VIDEO) return true
+        val smp = sampleFor(max(1, l.natW), max(16f, l.natW * abs(l.sx.at(frame.toFloat())) * scale))
+        return cache.containsKey("v:${l.id}:${l.srcStart + ((frame - l.inF) * l.speed).roundToInt()}:$smp")
+    }
 
     fun release() {
         cache.values.forEach { Native.nFree(it.h) }; cache.clear(); cacheBytes = 0
+        decoders.values.forEach { it.release() }; decoders.clear(); noDecoder.clear()
         retrievers.values.forEach { try { it.release() } catch (e: Exception) {} }; retrievers.clear()
     }
     fun invalidate() { cache.values.forEach { Native.nFree(it.h) }; cache.clear(); cacheBytes = 0; seqFiles.clear() }
@@ -155,6 +173,12 @@ class Compositor(val ctx: Context, val p: Project) {
             }
             LT.VIDEO -> {
                 val key = "v:${l.id}:$sf:$smp"; get(key)?.let { return it }
+                val us0 = (sf / p.fps * 1_000_000L).toLong().coerceAtLeast(0)
+                decoder(l)?.let { d ->
+                    val dw = max(2, l.natW / smp); val dh = max(2, l.natH / smp)
+                    val nb = try { d.frame(us0, (1_000_000L / p.fps).toLong(), dw, dh) } catch (e: Throwable) { decoders.remove(l.id)?.release(); noDecoder.add(l.id); 0L }
+                    if (nb != 0L) return put(key, nb, dw, dh)
+                }
                 val r = retrievers.getOrPut(l.id) { MediaMetadataRetriever().also { it.setDataSource(l.src) } }
                 val us = (sf / p.fps * 1_000_000L).toLong().coerceAtLeast(0)
                 val tw = max(2, l.natW / smp); val th = max(2, l.natH / smp)
@@ -279,7 +303,7 @@ class Compositor(val ctx: Context, val p: Project) {
                         max(1f, e.p("band", t) * bs), (e.p("refine", t) * bs).roundToInt().toFloat(), e.p("eps", t), (e.p("despeckle", t) * bs).roundToInt().toFloat(), e.p("view", t).roundToInt().toFloat(),
                         if (e.p("custom", t) > 0.5f) 1f else 0f, e.p("sr", t), e.p("sg", t), e.p("sb", t))
                     val tmp = e.p("temporal", t)
-                    val prev = if (tmp > 0.01f && frame - 1 >= l.inF) source(l, frame - 1, scale) else null
+                    val prev = if (tmp > 0.01f && frame - 1 >= l.inF && (!playback || cached(l, frame - 1, scale))) source(l, frame - 1, scale) else null
                     if (prev != null && prev.w == bw && prev.hh == bh) {
                         val ph = if (l.roto) rotoMatte(l, frame - 1, bw, bh) else 0L
                         Native.nKeyTemporal(work, if (l.roto) matte else 0L, f, prev.h, ph, tmp)

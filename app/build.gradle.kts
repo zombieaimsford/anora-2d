@@ -48,6 +48,11 @@ android {
     packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
 }
 
+composeCompiler {
+    // Layers/effects are mutable objects; strong skipping would leave their buttons and rows stale.
+    enableStrongSkippingMode = false
+}
+
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.10.01"))
     implementation("androidx.compose.ui:ui")

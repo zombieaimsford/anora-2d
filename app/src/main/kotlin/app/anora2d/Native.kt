@@ -48,4 +48,6 @@ object Native {
     @JvmStatic external fun nGetChannel(h: Long, ch: Int): FloatArray
     @JvmStatic external fun nMatteFromFloats(data: FloatArray, w: Int, hh: Int): Long
     @JvmStatic external fun nBench(): Float
+    @JvmStatic external fun nFromYuv(h: Long, y: java.nio.ByteBuffer, ys: Int, yp: Int, u: java.nio.ByteBuffer, us: Int, up: Int, v: java.nio.ByteBuffer, vs: Int, vp: Int,
+                                     hi: Int, cropL: Int, cropT: Int, sw: Int, sh: Int, rot: Int, bt709: Boolean, full: Boolean)
 }

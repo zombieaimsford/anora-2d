@@ -101,6 +101,8 @@ fun MediaPanel(ws: Workspace, onBrowse: () -> Unit, onImported: () -> Unit = {})
     var granted by remember { mutableStateOf(DeviceMedia.granted(ctx)) }
     var tick by remember { mutableIntStateOf(0) }
     val picked = remember { mutableStateListOf<Uri>() }
+    var viewing by remember { mutableStateOf<MediaItem?>(null) }
+    viewing?.let { v -> PreviewDialog(listOf(Viewable(v.uri, v.name, v.size)), 0) { viewing = null } }
     val req = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted = DeviceMedia.granted(ctx); tick++ }
 
     val device by produceState<List<MediaItem>>(emptyList(), query, granted, tick) {
@@ -142,6 +144,7 @@ fun MediaPanel(ws: Workspace, onBrowse: () -> Unit, onImported: () -> Unit = {})
                         Dim(listOfNotNull(if (m.kind == LT.VIDEO) durText(m.durMs) else null, if (m.w > 0) "${m.w}×${m.h}" else null, sizeText(m.size), m.folder.ifEmpty { null }).joinToString(" · "))
                     }
                     if (sel) Ico(Ic.Check, pal.accent, 16.dp)
+                    IconBtn(Ic.Eye, { viewing = m }, size = 30, iconSize = 16)
                 }
             }
             if (filter == 0 || filter == 3) {

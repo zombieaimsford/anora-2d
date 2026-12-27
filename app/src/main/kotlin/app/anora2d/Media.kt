@@ -67,6 +67,8 @@ object Cutter {
         return if (forward) (keys.firstOrNull { it >= us } ?: keys.last()) else (keys.lastOrNull { it <= us } ?: keys.first())
     }
 
+    private fun videoRotation(path: String) = Media.videoInfo(File(path))?.get(3) ?: 0
+
     /** Stream-copies segments (no decode / no re-encode) into one MP4.  Cuts land on key frames. Returns true on success. */
     fun cutAndJoin(segs: List<Seg>, outPath: String, onProgress: (Float) -> Unit = {}): Boolean {
         if (segs.isEmpty()) return false
@@ -74,8 +76,10 @@ object Cutter {
         var started = false
         val outTrack = HashMap<String, Int>()     // by "video"/"audio"
         var base = 0L
-        val buf = ByteBuffer.allocateDirect(4 * 1024 * 1024); val info = MediaCodec.BufferInfo()
+        val buf = ByteBuffer.allocateDirect(16 * 1024 * 1024); val info = MediaCodec.BufferInfo()
         try {
+            // keep phone footage the right way up
+            videoRotation(segs[0].path).let { if (it != 0) muxer.setOrientationHint(it) }
             for ((si, s) in segs.withIndex()) {
                 val ex = MediaExtractor(); ex.setDataSource(s.path)
                 val map = HashMap<Int, Int>()    // extractor track -> muxer track
@@ -88,19 +92,24 @@ object Cutter {
                 }
                 if (!started) { muxer.start(); started = true }
                 ex.seekTo(s.startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                var first = -1L; var last = 0L
-                while (true) {
+                val first = ex.sampleTime.coerceAtLeast(0); var end = 0L
+                val done = HashSet<Int>()
+                while (done.size < map.size) {
                     val ti = ex.sampleTrackIndex; if (ti < 0) break
-                    val ts = ex.sampleTime; if (ts > s.endUs) break
-                    if (first < 0) first = ts
-                    buf.clear(); val n = ex.readSampleData(buf, 0); if (n < 0) break
-                    info.set(0, n, base + (ts - first).coerceAtLeast(0), ex.sampleFlags)
-                    val mt = map[ti]; if (mt != null) muxer.writeSampleData(mt, buf, info)
-                    last = ts
+                    val ts = ex.sampleTime
+                    val mt = map[ti]
+                    // B-frames arrive out of order, so allow some slack past the end before giving up on a track
+                    if (ts > s.endUs + 500_000) done.add(ti)
+                    if (mt != null && ti !in done && ts >= first && ts < s.endUs) {
+                        buf.clear(); val n = ex.readSampleData(buf, 0); if (n < 0) break
+                        info.set(0, n, base + ts - first, if (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+                        muxer.writeSampleData(mt, buf, info)
+                        end = max(end, ts - first)
+                    }
                     if (!ex.advance()) break
-                    onProgress((si + (last - first).toFloat() / max(1L, s.endUs - s.startUs).toFloat().coerceAtMost(1e12f)) / segs.size)
+                    onProgress((si + ((ts - first).toFloat() / max(1L, s.endUs - first)).coerceIn(0f, 1f)) / segs.size)
                 }
-                base += (last - max(first, 0L)) + 33_000
+                base += end + 33_000
                 ex.release()
             }
             return true

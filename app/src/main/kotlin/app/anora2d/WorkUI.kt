@@ -275,6 +275,7 @@ fun Timeline(ws: Workspace, modifier: Modifier) {
     fun clampScroll() { scrollX = scrollX.coerceIn(0f, maxScroll()) }
     fun frameAt(x: Float) = ((x + scrollX) / curK()).roundToInt().coerceIn(0, max(0, p.dur - 1))
     val layers = p.layers.asReversed()
+    var menuFor by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {   // keep the playhead visible while playing
         snapshotFlow { ws.frame }.collect { f ->
@@ -282,6 +283,7 @@ fun Timeline(ws: Workspace, modifier: Modifier) {
         }
     }
 
+    menuFor?.let { id -> val l = p.layer(id); if (l != null) ClipMenu(ws, l) { menuFor = null } else menuFor = null }
     Glass(modifier, corner = 12) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val areaH = maxHeight - 28.dp
@@ -294,11 +296,11 @@ fun Timeline(ws: Workspace, modifier: Modifier) {
                         Spacer(Modifier.height(RULER_DP.dp))
                         layers.forEach { l ->
                             val sel = l.id == ws.selected
-                            Row(Modifier.height(ROW_DP.dp).fillMaxWidth().background(if (sel) pal.accent.copy(alpha = 0.16f) else Color.Transparent).pressable({ ws.selected = l.id; ws.touch() }).padding(start = 3.dp, end = 4.dp),
+                            key(l.id) { Row(Modifier.height(ROW_DP.dp).fillMaxWidth().dragReorder(l.id, ROW_DP, true, { d -> ws.moveLayer(l.id, -d) }) { ws.commit() }.background(if (sel) pal.accent.copy(alpha = 0.16f) else Color.Transparent).pressable({ ws.selected = l.id; ws.touch() }).padding(start = 3.dp, end = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically) {
                                 Box(Modifier.size(22.dp).pressable({ l.visible = !l.visible; ws.touch(); ws.commit() }), contentAlignment = Alignment.Center) { Ico(if (l.visible) Ic.Eye else Ic.EyeOff, if (l.visible) pal.dim else pal.dim.copy(alpha = 0.4f), 14.dp) }
                                 Text(l.name, color = if (sel) pal.text else pal.dim, fontSize = 10.5.sp, maxLines = 1, modifier = Modifier.weight(1f))
-                            }
+                            } }
                         }
                     }
                     Canvas(Modifier.weight(1f).height(canvasH).onSizeChanged { cw = it.width.toFloat(); clampScroll() }
@@ -316,7 +318,28 @@ fun Timeline(ws: Workspace, modifier: Modifier) {
                                         mode = if (abs(down.position.x - x0) < edge) 3 else if (abs(down.position.x - x1) < edge) 4 else if (down.position.x in x0..x1) 2 else 1
                                     }
                                 }
+                                // the playhead line can be grabbed anywhere, except on the selected clip's trim handles
+                                val onHead = abs(down.position.x - (ws.frame * kk0 - scrollX)) < 14f * d
+                                if (onHead && !((mode == 3 || mode == 4) && hit?.id == ws.selected)) mode = 1
                                 if (hit != null && mode != 1) { ws.selected = hit.id; ws.touch() }
+                                val held = hit
+                                if (held != null && mode != 1) {
+                                    var lifted = false
+                                    val quick = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                                        while (true) {
+                                            val ev = awaitPointerEvent(); val c = ev.changes.firstOrNull { it.pressed }
+                                            if (c == null) { lifted = true; break }
+                                            if (ev.changes.count { it.pressed } > 1 || (c.position - down.position).getDistance() > viewConfiguration.touchSlop) break
+                                        }
+                                        true
+                                    }
+                                    if (quick == null) {
+                                        menuFor = held.id
+                                        do { val ev = awaitPointerEvent(); ev.changes.forEach { it.consume() } } while (ev.changes.any { it.pressed })
+                                        return@awaitEachGesture
+                                    }
+                                    if (lifted) return@awaitEachGesture
+                                }
                                 if (mode == 1) ws.seek(frameAt(down.position.x))
                                 var moved = false; var multi = false; var acc = 0f
                                 var lastDist = 0f; var lastMid = 0f
@@ -347,8 +370,8 @@ fun Timeline(ws: Workspace, modifier: Modifier) {
                                                 if (l != null) { acc += dx / curK(); val n = acc.toInt(); if (n != 0) { acc -= n
                                                     when (mode) {
                                                         2 -> ws.move(l, n)
-                                                        3 -> { val m = min(n, l.outF - l.inF - 1).let { if (l.inF + it < 0) -l.inF else it }; l.inF += m; l.srcStart += (m * l.speed).roundToInt(); ws.touch() }
-                                                        4 -> { l.outF = max(l.inF + 1, l.outF + n); if (l.outF > ws.project.dur) ws.project.dur = l.outF; ws.touch() }
+                                                        3 -> { var m = min(n, l.outF - l.inF - 1); m = max(m, -l.inF); if (l.type == LT.VIDEO || l.type == LT.SEQ) m = max(m, -(l.srcStart / l.speed).toInt()); l.inF += m; l.srcStart = max(0, l.srcStart + (m * l.speed).roundToInt()); ws.touch() }
+                                                        4 -> { l.outF = max(l.inF + 1, min(l.outF + n, max(l.outF, ws.maxOut(l)))); if (l.outF > ws.project.dur) ws.project.dur = l.outF; ws.touch() }
                                                     } } }
                                             }
                                         }
@@ -397,7 +420,13 @@ fun Timeline(ws: Workspace, modifier: Modifier) {
                     }
                 }
                 Row(Modifier.fillMaxWidth().height(28.dp).padding(horizontal = 4.dp), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Dim("Drag to scrub · pinch to zoom", Modifier.weight(1f).padding(start = 4.dp))
+                    Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val l = ws.layer; val fr = ws.frame
+                        if (l == null || ws.playing) Dim("Drag the line to scrub · hold a clip for options · pinch to zoom", Modifier.padding(start = 4.dp))
+                        else if (fr > l.inF && fr < l.outF) { Chip("✂ Cut", false) { ws.split() }; Chip("Trim start", false) { ws.trimIn() }; Chip("Trim end", false) { ws.trimOut() }; Chip("⋯", false) { menuFor = l.id } }
+                        else if (fr >= l.outF) { Chip("⇥ Extend to here", true) { ws.extendTo(l, fr + 1) }; Chip("Slow to here", false) { ws.stretchTo(l, fr + 1) }; Chip("⋯", false) { menuFor = l.id } }
+                        else { Chip("⇤ Extend to here", true) { ws.extendTo(l, fr) }; Chip("⋯", false) { menuFor = l.id } }
+                    }
                     IconBtn(Ic.Left, { scrollX -= 200f * density; clampScroll() }, size = 24, iconSize = 14); IconBtn(Ic.Right, { scrollX += 200f * density; clampScroll() }, size = 24, iconSize = 14)
                     IconBtn(Ic.Minus, { val kk = curK(); val mid = cw / 2f; val fu = (mid + scrollX) / kk; zoom = max(0.15f * density, kk / 1.5f); scrollX = fu * zoom - mid; clampScroll() }, size = 24, iconSize = 14)
                     IconBtn(Ic.Plus, { val kk = curK(); val mid = cw / 2f; val fu = (mid + scrollX) / kk; zoom = min(90f * density, kk * 1.5f); scrollX = fu * zoom - mid; clampScroll() }, size = 24, iconSize = 14)
@@ -409,6 +438,28 @@ fun Timeline(ws: Workspace, modifier: Modifier) {
 }
 
 // ============================================================ dialogs
+@Composable
+fun ClipMenu(ws: Workspace, l: Layer, onDismiss: () -> Unit) {
+    val pal = LocalPal.current; val r = ws.rev; val fr = ws.frame
+    val inside = fr > l.inF && fr < l.outF
+    fun go(a: () -> Unit) { ws.selected = l.id; a(); onDismiss() }
+    AlertDialog(onDismissRequest = onDismiss, containerColor = pal.surface, title = { Title(l.name) },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            if (inside) {
+                NavRow("Cut at playhead", Ic.Cut, false) { go { ws.split() } }
+                NavRow("Trim start to playhead", Ic.Left, false) { go { ws.trimIn() } }
+                NavRow("Trim end to playhead", Ic.Right, false) { go { ws.trimOut() } }
+            } else NavRow("Extend to playhead", Ic.Fit, false) { go { ws.extendTo(l, if (fr >= l.outF) fr + 1 else fr) } }
+            if (fr > l.inF) NavRow("Change speed to end at playhead", Ic.Sliders, false) { go { ws.stretchTo(l, fr + 1) } }
+            Dim("Duration ${timeText(l.outF - l.inF, ws.project.fps)} · speed ${"%.2f".format(l.speed)}×")
+            FlowRow2 { listOf(0.25f, 0.5f, 1f, 1.5f, 2f, 4f).forEach { s -> Chip("${s}×", abs(l.speed - s) < 0.01f) { ws.setSpeed(l, s) } } }
+            LSlider("Duration (frames)", (l.outF - l.inF).toFloat(), 1f, max(600f, (l.outF - l.inF) * 4f), { v -> ws.stretchTo(l, l.inF + v.roundToInt()) }, step = 1f)
+            NavRow("Duplicate", Ic.Copy, false) { go { ws.duplicate() } }
+            NavRow("Delete", Ic.Trash, false) { go { ws.delete() } }
+        } },
+        confirmButton = { Btn("Done", onDismiss) })
+}
+
 @Composable
 fun ExportDialog(ws: Workspace, onDismiss: () -> Unit, onFormat: () -> Unit) {
     val pal = LocalPal.current; val ctx = LocalContext.current; val p = ws.project

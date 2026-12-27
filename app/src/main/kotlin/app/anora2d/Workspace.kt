@@ -45,8 +45,6 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
     val lock = Any()
     private val undo = ArrayList<String>(); private var undoIdx = -1
     private val trigger = Channel<Unit>(Channel.CONFLATED)
-    private val bmps = arrayOfNulls<Bitmap>(2); private var bmpI = 0
-    private var scopeCounter = 0
 
     init {
         project.layers.firstOrNull()?.let { selected = it.id }
@@ -90,24 +88,42 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
         val maxW = when (Prefs.quality) { 1 -> 480; 2 -> 960; 3 -> 1440; else -> when (Prefs.tier) { 0 -> 640; 1 -> 960; else -> 1280 } }
         return min(1f, maxW.toFloat() / max(project.w, project.h)).coerceAtLeast(0.1f)
     }
+    private class Shot(val img: ImageBitmap, val scale: Float, val w: Int, val h: Int)
+    private val shots = object : android.util.LruCache<Int, Shot>((Runtime.getRuntime().maxMemory() / 5 / 1024).toInt()) {
+        override fun sizeOf(key: Int, value: Shot) = value.w * value.h * 4 / 1024
+    }
+    private var shotSig = ""
+    private var playDiv = 1f
+
     private fun renderNow() {
         try {
             val f = frame.coerceIn(0, max(0, project.dur - 1)); val t0 = System.nanoTime()
-            var h = synchronized(lock) { comp.render(f, previewScale()) }
+            val full = previewScale()
+            val sig = "$rev|$depthView|$selected|${Prefs.exposure}|$full"
+            if (sig != shotSig) { shots.evictAll(); shotSig = sig }
+            val hit = shots.get(f)
+            if (hit != null && (playing || hit.scale >= full)) { previewW = hit.w; previewH = hit.h; preview = hit.img; renderMs = (System.nanoTime() - t0) / 1e6f; return }
+            val scale = if (playing) full * playDiv else full
+            var h = synchronized(lock) { comp.playback = playing; comp.render(f, scale) }
             if (depthView) layer?.let { l -> synchronized(lock) {
-                val d = comp.depthOfLayer(l, f, previewScale())
+                val d = comp.depthOfLayer(l, f, scale)
                 if (d != 0L) { val g = Native.nGrayView(d); Native.nFree(d); Native.nFree(h); h = g }
             } }
             val w = Native.nWidth(h); val hh = Native.nHeight(h)
-            bmpI = 1 - bmpI
-            var b = bmps[bmpI]; if (b == null || b.width != w || b.height != hh) { b = Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888); bmps[bmpI] = b }
-            Native.nToBitmap(h, b!!, Prefs.exposure)
-            if (Prefs.showScopes && (mode == 1 || "scopes" in popups) && (++scopeCounter % 2 == 0 || !playing)) {
+            val b = Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888)
+            Native.nToBitmap(h, b, Prefs.exposure)
+            if (Prefs.showScopes && (mode == 1 || "scopes" in popups) && !playing) {
                 val W = 256; val Hh = 128; val ints = IntArray(W * Hh); Native.nScope(h, scopeKind, ints, W, Hh)
                 scopeBmp = Bitmap.createBitmap(ints, W, Hh, Bitmap.Config.ARGB_8888).asImageBitmap()
             }
             Native.nFree(h)
-            previewW = w; previewH = hh; preview = b.asImageBitmap(); renderMs = (System.nanoTime() - t0) / 1e6f
+            val img = b.asImageBitmap()
+            shots.put(f, Shot(img, scale, w, hh))
+            previewW = w; previewH = hh; preview = img; renderMs = (System.nanoTime() - t0) / 1e6f
+            if (playing) {   // trade preview pixels for real-time speed; paused frames and exports stay full quality
+                val budget = 1000f / project.fps
+                if (renderMs > budget) playDiv = max(0.4f, playDiv * 0.85f) else if (renderMs < budget * 0.5f) playDiv = min(1f, playDiv * 1.1f)
+            }
         } catch (e: Throwable) { message = "Render error: ${e.message}" }
     }
 
@@ -123,8 +139,54 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
                 if (acc >= 1.0) { val adv = acc.toInt(); acc -= adv; frame = if (frame + adv >= project.dur) 0 else frame + adv; requestRender() }
             }
         }
+        else requestRender()
     }
     fun seek(f: Int) { frame = f.coerceIn(0, max(0, project.dur - 1)); requestRender() }
+
+    // ---------------------------------------------------------------- clip timing
+    private val srcLens = HashMap<String, Int>()
+    /** Length of the clip's footage in project frames (stills and generated layers are endless). */
+    fun sourceLen(l: Layer): Int = when (l.type) {
+        LT.VIDEO -> srcLens.getOrPut(l.src) { Media.videoInfo(File(l.src))?.let { (it[2] / 1000f * project.fps).roundToInt() } ?: 1_000_000 }
+        LT.SEQ -> srcLens.getOrPut(l.src) { File(l.src).listFiles()?.size ?: 1_000_000 }
+        else -> 1_000_000
+    }
+    fun maxOut(l: Layer): Int = if (l.type == LT.VIDEO || l.type == LT.SEQ) l.inF + max(1, ((sourceLen(l) - l.srcStart) / l.speed).toInt()) else 1_000_000
+    private fun grow(out: Int) { if (out > project.dur) project.dur = out }
+    fun extendTo(l: Layer, f: Int) {
+        if (f > l.outF) {
+            val o = min(f, maxOut(l))
+            if (o <= l.outF) { toast("No more footage after this clip — use Slow to here"); return }
+            l.outF = o; grow(o)
+        } else if (f < l.inF) {
+            val room = if (l.type == LT.VIDEO || l.type == LT.SEQ) (l.srcStart / l.speed).toInt() else l.inF
+            val n = min(l.inF - f, room)
+            if (n <= 0) { toast("No more footage before this clip"); return }
+            l.inF -= n; l.srcStart = max(0, l.srcStart - (n * l.speed).roundToInt())
+        }
+        touch(); commit()
+    }
+    /** Keeps the same footage and changes speed so the clip ends at `end`. */
+    fun stretchTo(l: Layer, end: Int) {
+        val len = end - l.inF; if (len < 1) return
+        val used = (l.outF - l.inF) * l.speed
+        l.speed = (used / len).coerceIn(0.05f, 20f); l.outF = l.inF + max(1, (used / l.speed).roundToInt()); grow(l.outF); touch(); commit()
+    }
+    fun setSpeed(l: Layer, s: Float) {
+        val used = (l.outF - l.inF) * l.speed
+        l.speed = s.coerceIn(0.05f, 20f); l.outF = l.inF + max(1, (used / l.speed).roundToInt()); grow(l.outF); touch(); commit()
+    }
+    /** +1 = one step up the stack (drawn later, on top). */
+    fun moveLayer(id: String, dir: Int) {
+        val i = project.layers.indexOfFirst { it.id == id }; val j = i + dir
+        if (i < 0 || j < 0 || j >= project.layers.size) return
+        synchronized(lock) { val l = project.layers.removeAt(i); project.layers.add(j, l) }; touch()
+    }
+    fun moveEffect(l: Layer, e: Effect, dir: Int) {
+        val i = l.effects.indexOf(e); val j = i + dir
+        if (i < 0 || j < 0 || j >= l.effects.size) return
+        synchronized(lock) { l.effects.removeAt(i); l.effects.add(j, e) }; touch()
+    }
 
     // ---------------------------------------------------------------- layers
     private fun newId() = UUID.randomUUID().toString().take(8)
@@ -206,9 +268,9 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
         synchronized(lock) { project.layers.add(project.layers.indexOf(l) + 1, c) }; selected = c.id; touch(); commit() }
     fun delete() { val l = layer ?: return
         synchronized(lock) { project.layers.remove(l) }; selected = project.layers.lastOrNull()?.id ?: ""; touch(); commit() }
-    fun trimIn() { val l = layer ?: return; if (frame >= l.outF) return
+    fun trimIn() { val l = layer ?: return; if (frame <= l.inF || frame >= l.outF) { toast("Move the playhead inside the clip to trim"); return }
         l.srcStart += ((frame - l.inF) * l.speed).roundToInt(); l.inF = frame; touch(); commit() }
-    fun trimOut() { val l = layer ?: return; if (frame <= l.inF) return; l.outF = frame; touch(); commit() }
+    fun trimOut() { val l = layer ?: return; if (frame <= l.inF || frame >= l.outF) { toast("Move the playhead inside the clip to trim"); return }; l.outF = frame; touch(); commit() }
     fun move(l: Layer, df: Int) { val d = max(df, -l.inF); l.inF += d; l.outF += d; if (l.outF > project.dur) project.dur = l.outF; touch() }
     fun reorder(up: Boolean) { val l = layer ?: return; val i = project.layers.indexOf(l); val j = if (up) i + 1 else i - 1
         if (j < 0 || j >= project.layers.size) return; synchronized(lock) { project.layers.removeAt(i); project.layers.add(j, l) }; touch(); commit() }
@@ -362,7 +424,8 @@ class Workspace(val ctx: Context, val project: Project, private val scope: Corou
         var rgb: FloatArray? = null
         synchronized(lock) { val s = comp.source(l, frame, previewScale()); if (s != null) { val q = projToBuf(l, frame, s, pp[0], pp[1]); if (q != null) rgb = Native.nSample(s.h, q[0], q[1], 4) } }
         val c = rgb ?: return
-        var e = l.effects.lastOrNull { it.type == "key" }; if (e == null) { e = Effect("key"); l.effects.add(e) }
+        val e = l.effects.lastOrNull { it.type == "key" }
+        if (e == null) { tool = 0; toast("Add the Keyer from “Add effect” first"); return }
         e.params["custom"]!!.base = 1f; e.params["sr"]!!.base = c[0]; e.params["sg"]!!.base = c[1]; e.params["sb"]!!.base = c[2]
         tool = 0; touch(); commit(); toast("Screen colour picked")
     }

@@ -64,7 +64,7 @@ fun App() {
         when (s) {
             is Screen.Home -> HomeScreen(onOpen = { open(it) }, onSettings = { screen = Screen.Settings }, onFiles = { screen = Screen.Files })
             is Screen.Settings -> SettingsScreen(onBack = { screen = Screen.Home })
-            is Screen.Files -> FilesScreen(onBack = { screen = Screen.Home }, onPick = null)
+            is Screen.Files -> FilesScreen(onBack = { screen = Screen.Home })
             is Screen.Work -> WorkScreen(s.ws, onClose = { close() })
         }
     }
